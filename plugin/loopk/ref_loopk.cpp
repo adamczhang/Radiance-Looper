@@ -27,6 +27,22 @@ float sumsq_blockwise(const uint16_t* x, int64_t n) {
         for (int i = 0; i < s; ++i) p[i] = p[i] + p[i + s];
     return p[0];
 }
+/* The same over f32 values. */
+template <class F>
+float sumsq_blockwise_f(F at, int64_t n) {
+    float p[kThreads];
+    for (int t = 0; t < kThreads; ++t) {
+        float acc = 0.0f;
+        for (int64_t k = t; k < n; k += kThreads) {
+            const float v = at(k);
+            acc = acc + v * v;
+        }
+        p[t] = acc;
+    }
+    for (int s = kThreads / 2; s > 0; s >>= 1)
+        for (int i = 0; i < s; ++i) p[i] = p[i] + p[i + s];
+    return p[0];
+}
 
 }  /* namespace */
 
@@ -47,6 +63,14 @@ int loopk_ref_entry_pre(const RadArgs* a, RadStream) {
             const float rms_a = std::sqrt(sumsq_blockwise(ar + s * c.n, c.n) * inv_n + c.eps);
             const float rms_m = std::sqrt(sumsq_blockwise(mrow.data() + s * c.n, c.n) * inv_n + c.eps);
             const float ia = 1.0f / rms_a, im = 1.0f / rms_m;
+            float sc = rms_a;
+            if (c.rms_match) {
+                const uint16_t* ms = mrow.data() + s * c.n;
+                const float* ws = c.w_s + s * c.n;
+                const float su = sumsq_blockwise_f(
+                    [&](int64_t j) { return (rad_bf16_to_f32(ms[j]) * im) * ws[j]; }, c.n);
+                sc = rms_a / std::sqrt(su * inv_n + c.eps);
+            }
             for (int64_t j = 0; j < c.n; ++j) {
                 const int64_t k = s * c.n + j;
                 const float av = rad_bf16_to_f32(ar[k]);
@@ -54,7 +78,7 @@ int loopk_ref_entry_pre(const RadArgs* a, RadStream) {
                 const float u = mv * im;
                 cr[k] = rad_f32_to_bf16(u);
                 cr[D + k] = rad_f32_to_bf16(av * ia);
-                const float s_hat = (u * c.w_s[k]) * rms_a;
+                const float s_hat = (u * c.w_s[k]) * sc;
                 hr[k] = rad_f32_to_bf16(av + c.gs[k] * (s_hat - av));
             }
         }
@@ -122,12 +146,12 @@ int ref_site(const LoopkSiteCall& c) {
                 if (c.y_f32) {
                     float* yp = (float*)q.y + m * q.y_ld + n;
                     float yv = *yp;
-                    if (o == 0 && c.k1) yv = yv * c.k1[n];
+                    if (o == 0 && c.k1) yv = c.k1[n] == 0.0f ? 0.0f : yv * c.k1[n];
                     *yp = yv + acc;
                 } else {
                     uint16_t* yp = (uint16_t*)q.y + m * q.y_ld + n;
                     float yv = rad_bf16_to_f32(*yp);
-                    if (o == 0 && c.k1) yv = yv * c.k1[n];
+                    if (o == 0 && c.k1) yv = c.k1[n] == 0.0f ? 0.0f : yv * c.k1[n];
                     *yp = rad_f32_to_bf16(yv + acc);
                 }
             }
@@ -148,4 +172,32 @@ int loopk_ref_expand(const RadArgs* a, RadStream) {
     LoopkSiteCall c{};
     const int rc = loopk_expand_args(a, &c);
     return rc != RAD_OK ? rc : ref_site(c);
+}
+
+int loopk_ref_rms_mix(const RadArgs* a, RadStream) {
+    LoopkRmsMixCall c{};
+    const int rc = loopk_rms_mix_args(a, &c);
+    if (rc != RAD_OK) return rc;
+    const int64_t D = c.n * c.hc;
+    std::vector<uint16_t> rrow((size_t)D);
+    for (int64_t r = 0; r < c.M; ++r) {
+        const float* dr = c.d + r * c.d_ld;
+        const uint16_t* rr = c.ref + r * c.ref_ld;
+        uint16_t* yr = c.y + r * c.y_ld;
+        for (int64_t k = 0; k < D; ++k) rrow[(size_t)k] = rr[k];     /* y may be ref */
+        for (int64_t s = 0; s < c.hc; ++s) {
+            const float inv_n = 1.0f / (float)c.n;
+            const float* ds = dr + s * c.n;
+            const float sd = sumsq_blockwise_f([&](int64_t j) { return ds[j]; }, c.n);
+            const float sr = sumsq_blockwise(rrow.data() + s * c.n, c.n);
+            const float sc = std::sqrt(sr * inv_n + c.eps) / std::sqrt(sd * inv_n + c.eps);
+            for (int64_t j = 0; j < c.n; ++j) {
+                const int64_t k = s * c.n + j;
+                float yv = rad_bf16_to_f32(yr[k]);
+                if (c.k1) yv = yv * c.k1[k];
+                yr[k] = rad_f32_to_bf16(yv + c.g[k] * (ds[j] * sc));
+            }
+        }
+    }
+    return RAD_OK;
 }

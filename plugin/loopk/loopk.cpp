@@ -10,10 +10,12 @@ namespace {
 #define PI(k)  { (k), RAD_P_INT, RAD_REQUIRED, 0 }
 #define PF(k)  { (k), RAD_P_F64, RAD_REQUIRED, 0 }
 #define PS(k)  { (k), RAD_P_STR, RAD_REQUIRED, 0 }
-const RadParamSpec kEntryParams[] = { PI("M"), PI("n"), PI("hc"), PF("eps"), PS("dtype") };
+const RadParamSpec kEntryParams[] = { PI("M"), PI("n"), PI("hc"), PF("eps"), PS("dtype"),
+                                      { "rms_match", RAD_P_INT, RAD_OPTIONAL, 0 } };
 const RadParamSpec kScaleParams[] = { PI("M"), PI("n"), PS("dtype") };
 const RadParamSpec kSiteParams[] = { PI("M"), PI("K"), PI("R"), PS("dtype") };
 const RadParamSpec kExpandParams[] = { PI("M"), PI("N"), PI("R"), PS("dtype") };
+const RadParamSpec kRmsMixParams[] = { PI("M"), PI("n"), PI("hc"), PF("eps"), PS("dtype") };
 #undef PI
 #undef PF
 #undef PS
@@ -54,13 +56,22 @@ const RadOperandSpec kExpandOperands[] = {
     { "k1",     RAD_OPD_IN,    1 },
 };
 
+const RadOperandSpec kRmsMixOperands[] = {
+    { "d",   RAD_OPD_IN,    0 },
+    { "ref", RAD_OPD_IN,    0 },
+    { "g",   RAD_OPD_IN,    0 },
+    { "k1",  RAD_OPD_IN,    1 },
+    { "y",   RAD_OPD_INOUT, 0 },
+};
+
 const RadOpSchema kSchemas[LOOPK_N_OPS] = {
-    { "loop_entry_pre", kEntryParams, 5, kEntryOperands, 6,
+    { "loop_entry_pre", kEntryParams, 6, kEntryOperands, 6,
       "The looped adapter's workspace-entry norms and state mix over [M, hc*n] rows of hc streams "
       "of n: rms_x[s] = sqrt(mean(x[s]^2) + eps) per row and stream for x in {anchor, m}; cat = "
       "[bf16(m / rms_m) | bf16(anchor / rms_a)], [M, 2*hc*n]; h = bf16(anchor + gs * ((m / rms_m) "
       "* w_s * rms_a - anchor)). f32 throughout, one rounding a stored value; w_s and gs are "
-      "[hc*n] f32; h may be m." },
+      "[hc*n] f32; h may be m. With rms_match 1 (optional, default 0): h = bf16(anchor + gs * "
+      "(u * rms_a / rms_u - anchor)), u = (m / rms_m) * w_s, rms_u its RMS (eps inside)." },
     { "loop_scale_cols", kScaleParams, 3, kScaleOperands, 3,
       "y[m, k] = bf16(x[m, k] * scale[k]) over [M, n] bf16 rows, scale [n] f32; without scale, "
       "y = x. y may be x." },
@@ -76,10 +87,19 @@ const RadOpSchema kSchemas[LOOPK_N_OPS] = {
     { "loop_expand", kExpandParams, 4, kExpandOperands, 5,
       "y[m, n] = y[m, n] * k1[n] + g[n] * sum_j t[m, j] * lora_b[n, j] over [M, N] rows of "
       "`dtype` (bf16 or f32), t [M, R] f32 (R <= 128), lora_b [N, R] bf16, g and k1 [N] f32 and "
-      "each 1 where absent; the sum over j in order, f32 arithmetic, one rounding a value." },
+      "each 1 where absent; the sum over j in order, f32 arithmetic, one rounding a value. Where "
+      "k1[n] is 0, y's old value is not used (y = g * sum)." },
+    { "loop_rms_mix", kRmsMixParams, 5, kRmsMixOperands, 5,
+      "An RMS-matched update over [M, hc*n] rows of hc streams of n: per row and stream s, sc = "
+      "sqrt(mean(ref[s]^2) + eps) / sqrt(mean(d[s]^2) + eps); y = bf16(y * k1 + g * (d * sc)). "
+      "d f32, ref and y bf16 (y may be ref), g and k1 [hc*n] f32 (k1 1 where absent); sums of "
+      "squares in a fixed order (loopk.hip), f32 arithmetic." },
 };
 
 const RadConstraint kEntryC[] = {
+    RAD_CGE("M", 1), RAD_CGE("n", 1), RAD_CGE("hc", 1), RAD_CLE("hc", 8), RAD_CIN("dtype", "bf16"),
+};
+const RadConstraint kRmsMixC[] = {
     RAD_CGE("M", 1), RAD_CGE("n", 1), RAD_CGE("hc", 1), RAD_CLE("hc", 8), RAD_CIN("dtype", "bf16"),
 };
 const RadConstraint kScaleC[] = {
@@ -128,7 +148,7 @@ bool vec_of(const RadTensor* t, int64_t n) {
 const RadPluginInfo kInfo = {
     RAD_PLUGIN_KERNEL, "loopk", "0.1.0",
     "Looped Qwen4-Exp adapter: workspace-entry norms and state mix, column scale / copy, one-launch "
-    "LoRA site and expand", "gfx1201",
+    "LoRA site and expand, v4's RMS-matched update", "gfx1201",
 };
 
 }  /* namespace */
@@ -142,7 +162,7 @@ RadKernelInfo loopk_row(int op, RadLaunchFn launch, const char* name, int domain
     RadKernelInfo r{};
     r.name = name;
     r.op = kSchemas[op].op;
-    r.family = op >= 2 ? "lora" : "norm";
+    r.family = op == 2 || op == 3 ? "lora" : "norm";
     r.dtypes = "bf16 rows, f32 vectors, f32 arithmetic";
     if (op == 2) {
         r.computes = "a LoRA site in one launch: one block of 1,024 threads a row (or a few, each "
@@ -159,6 +179,13 @@ RadKernelInfo loopk_row(int op, RadLaunchFn launch, const char* name, int domain
         r.dtypes = "f32 t, g and k1; bf16 B; bf16 or f32 y";
         r.constraints = kExpandC;
         r.n_constraints = (int)(sizeof kExpandC / sizeof kExpandC[0]);
+    } else if (op == 4) {
+        r.computes = "v4's RMS-matched update y = y * k1 + g * d * rms(ref) / rms(d): one block a "
+                     "(row, stream), the sums of squares in a fixed order";
+        r.shape = "any M, n and hc <= 8";
+        r.dtypes = "f32 d, g and k1; bf16 ref and y";
+        r.constraints = kRmsMixC;
+        r.n_constraints = (int)(sizeof kRmsMixC / sizeof kRmsMixC[0]);
     } else if (op == 0) {
         r.computes = "the workspace entry's two grouped RMS norms, their gain-free bf16 rows and "
                      "the RMS-matched state mix: one block a row, the sums of squares in a fixed "
@@ -202,6 +229,35 @@ int loopk_entry_args(const RadArgs* a, LoopkEntryCall* out) {
     c.cat = (uint16_t*)CAT->data;
     c.h = (uint16_t*)H->data;
     c.M = rh; c.n = n; c.hc = hc;
+    c.eps = (float)eps;
+    c.rms_match = rad_args_geti_or(a, "rms_match", 0) != 0 ? 1 : 0;
+    *out = c;
+    return RAD_OK;
+}
+
+int loopk_rms_mix_args(const RadArgs* a, LoopkRmsMixCall* out) {
+    if (!a || !out || a->n_t < 5) return RAD_E_INVAL;
+    const RadTensor *Dt = rad_arg_in(a, 0), *R = rad_arg_in(a, 1), *G = rad_arg_in(a, 2);
+    const RadTensor *K1 = rad_arg_in(a, 3), *Y = rad_arg_in(a, 4);
+    if (!Dt || !R || !G || !Y) return RAD_E_INVAL;
+    if (K1 && (K1->dtype == RAD_DT_INVALID || !K1->data)) K1 = nullptr;
+    const int64_t n = rad_args_geti_or(a, "n", 0), hc = rad_args_geti_or(a, "hc", 0);
+    const double eps = rad_args_getf_or(a, "eps", 1e-6);
+    if (n <= 0 || hc <= 0 || hc > 8 || !std::isfinite(eps) || eps < 0) return RAD_E_SHAPE;
+    const int64_t D = n * hc;
+    LoopkRmsMixCall c{};
+    int64_t rd = 0, rr = 0, ry = 0;
+    if (!rows_of(Dt, RAD_F32, D, &rd, &c.d_ld) || !rows_of(R, RAD_BF16, D, &rr, &c.ref_ld) ||
+        !rows_of(Y, RAD_BF16, D, &ry, &c.y_ld))
+        return RAD_E_SHAPE;
+    if (!vec_of(G, D) || (K1 && !vec_of(K1, D))) return RAD_E_SHAPE;
+    if (ry <= 0 || rd < ry || rr < ry || ry > 0x7fffffff) return RAD_E_SHAPE;
+    c.d = (const float*)Dt->data;
+    c.ref = (const uint16_t*)R->data;
+    c.g = (const float*)G->data;
+    c.k1 = K1 ? (const float*)K1->data : nullptr;
+    c.y = (uint16_t*)Y->data;
+    c.M = ry; c.n = n; c.hc = hc;
     c.eps = (float)eps;
     *out = c;
     return RAD_OK;
@@ -371,11 +427,13 @@ extern "C" const RadKernelInfo* rad_kernel_at(int i) {
         loopk_row(1, loopk_dev_scale_cols, "loopk_scale_cols",     RAD_DOMAIN_DEVICE),
         loopk_row(2, loopk_dev_lora_site,  "loopk_lora_site",      RAD_DOMAIN_DEVICE),
         loopk_row(3, loopk_dev_expand,     "loopk_expand",         RAD_DOMAIN_DEVICE),
+        loopk_row(4, loopk_dev_rms_mix,    "loopk_rms_mix",        RAD_DOMAIN_DEVICE),
 #endif
         loopk_row(0, loopk_ref_entry_pre,  "ref_loopk_entry_pre",  RAD_DOMAIN_HOST),
         loopk_row(1, loopk_ref_scale_cols, "ref_loopk_scale_cols", RAD_DOMAIN_HOST),
         loopk_row(2, loopk_ref_lora_site,  "ref_loopk_lora_site",  RAD_DOMAIN_HOST),
         loopk_row(3, loopk_ref_expand,     "ref_loopk_expand",     RAD_DOMAIN_HOST),
+        loopk_row(4, loopk_ref_rms_mix,    "ref_loopk_rms_mix",    RAD_DOMAIN_HOST),
     };
     return i >= 0 && i < LOOPK_N_DEV + LOOPK_N_OPS ? &rows[i] : nullptr;
 }

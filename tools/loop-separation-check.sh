@@ -16,7 +16,7 @@
 #
 # Usage:
 #   tools/loop-separation-check.sh [--base REF] [--worktree] [--overlay OPTIONS]
-#     --base REF        the upstream commit (default fe12b49a, Radiance 2.4.1)
+#     --base REF        the upstream commit (default 63965a4e, Radiance 2.6.0)
 #     --worktree        check the working tree (tracked changes and untracked files) instead of
 #                       REF..HEAD, for use before a commit
 #     --overlay         also run (b); needs a card and a model. Options (environment or flags):
@@ -26,12 +26,12 @@
 #       --config YAML      a server config naming the model and server.port (required)
 #       --keep DIR         make the overlay home in DIR and keep it (default: a temp dir, removed)
 #     Any RADIANCE_LOOP_* in the environment reaches the server, so the overlay can run looped.
-#   RADIANCE_STOCK names an unmodified v2.4.1 checkout with a build (default: none; give the two
+#   RADIANCE_STOCK names an unmodified v2.6.0 checkout with a build (default: none; give the two
 #   paths). Exit status 0 only when every check run passes.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-base=fe12b49a
+base=63965a4e   # Radiance 2.6.0 (B2 merge, 2026-12-05)
 mode=range
 overlay=0
 stock_dir="${RADIANCE_STOCK:-}"
@@ -54,7 +54,7 @@ done
 
 # ---------------------------------------------------------------- (a) the diff
 # Paths the loop owns outright (new files; any content).
-own_re='^(arch/qwen4exp_fp8/loop/|plugin/loopk/|arch/common/rad_loop_hook\.h$|docs/LOOP\.md$|tools/loop-separation-check\.sh$|\.github/README\.md$|AGENTS\.md$)'
+own_re='^(arch/qwen4exp_fp8/loop/|plugin/loopk/|arch/common/rad_loop_hook\.h$|docs/LOOP\.md$|tools/loop-separation-check\.sh$|tools/loop-export/|\.github/README\.md$|AGENTS\.md$)'
 # Stock files the loop may touch with marked lines only.
 stock_files=(
   arch/common/rad_block_gdn_q.h

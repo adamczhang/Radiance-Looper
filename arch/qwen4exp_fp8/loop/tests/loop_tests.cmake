@@ -3,9 +3,10 @@
 #
 #   loop_graph_test          the looped step on the stock recording fakes (tests/arch_fakes.h):
 #                            lint clean, adapter op counts, virtual KV layers, unfused router only
-#                            where the loop needs it. CPU only; skips without an adapter.
+#                            where the loop needs it; multi-block adapters (LOOP_TEST_MB_ADAPTERS).
+#                            CPU only; skips without an adapter.
 #   loop_graph_fingerprint   the plugin with no adapter, and with the adapter at one pass, declares
-#                            and issues exactly what the stock v2.4.1 plugin (LOOP_TEST_STOCK_REF,
+#                            and issues exactly what the stock v2.6.0 plugin (LOOP_TEST_STOCK_REF,
 #                            read from git) does, hash for hash, at TP1 / TP2 / TP4. CPU only.
 #   loop_module_test         the loop's kernels and folds on a card against the reference's
 #                            goldens (label gpu); skips without a card, an adapter or goldens.
@@ -15,9 +16,11 @@
 # environment of the same names.
 set(LOOP_TEST_ADAPTER "" CACHE FILEPATH
     "Radiance Looper tests: ckpt_final.safetensors of the looped adapter (empty: those cases skip)")
+set(LOOP_TEST_MB_ADAPTERS "" CACHE STRING
+    "Radiance Looper tests: multi-block adapters (make_random_adapter.py --blocks), colon-separated (empty: that case skips)")
 set(LOOP_TEST_GOLDEN "" CACHE PATH
     "Radiance Looper tests: the reference's golden directory (empty: loop_module_test skips)")
-set(LOOP_TEST_STOCK_REF "fe12b49a" CACHE STRING
+set(LOOP_TEST_STOCK_REF "63965a4e" CACHE STRING   # Radiance 2.6.0
     "Radiance Looper tests: the upstream commit whose qwen4exp the fingerprint test compares with")
 
 set(_loop_dir ${CMAKE_SOURCE_DIR}/arch/qwen4exp_fp8/loop)
@@ -28,14 +31,16 @@ if(TARGET arch_test)
   target_sources(arch_test PRIVATE ${_loop_dir}/loop_adapter.cpp
                                    ${_loop_dir}/tests/arch_test_stream_stubs.cpp)
 endif()
-set(_loop_env "LOOP_TEST_ADAPTER=${LOOP_TEST_ADAPTER}" "LOOP_TEST_GOLDEN=${LOOP_TEST_GOLDEN}")
+set(_loop_env "LOOP_TEST_ADAPTER=${LOOP_TEST_ADAPTER}" "LOOP_TEST_GOLDEN=${LOOP_TEST_GOLDEN}"
+              "LOOP_TEST_MB_ADAPTERS=${LOOP_TEST_MB_ADAPTERS}")
 
 # ---- the graph tests: the plugin's source compiled into the test over the fakes, no core.
 function(loop_graph_exe name)
   add_executable(${name} ${_loop_dir}/tests/loop_graph_test.cpp ${CMAKE_SOURCE_DIR}/core/util/rad_util.cpp)
   target_link_libraries(${name} PRIVATE radiance::abi ${CMAKE_DL_LIBS} pthread)
   target_compile_options(${name} PRIVATE -O1 -Wno-unused-function -Wno-unused-variable)
-  target_compile_definitions(${name} PRIVATE LOOP_TEST_ADAPTER_DEFAULT="${LOOP_TEST_ADAPTER}")
+  target_compile_definitions(${name} PRIVATE LOOP_TEST_ADAPTER_DEFAULT="${LOOP_TEST_ADAPTER}"
+                                             LOOP_TEST_MB_ADAPTERS_DEFAULT="${LOOP_TEST_MB_ADAPTERS}")
   set_target_properties(${name} PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
 endfunction()
 
@@ -104,4 +109,17 @@ if(RAD_HIP_FOUND AND TARGET libr4d AND TARGET loopk)
   add_test(NAME loop_module_test COMMAND loop_module_test)
   set_tests_properties(loop_module_test PROPERTIES LABELS gpu SKIP_RETURN_CODE 77 RUN_SERIAL TRUE
                        TIMEOUT 300 ENVIRONMENT "${RAD_TEST_CARD_ENV};${_loop_env}")
+
+  # v4's pieces (loop_rms_mix, loop_entry_pre rms_match, loop_expand's overwrite): device == host rows.
+  add_executable(loopk_v4_test ${_loop_dir}/tests/loopk_v4_test.cpp)
+  target_link_libraries(loopk_v4_test PRIVATE stdc++ "$<LINK_LIBRARY:WHOLE_ARCHIVE,rad_core>" ${CMAKE_DL_LIBS})
+  set_target_properties(loopk_v4_test PROPERTIES ENABLE_EXPORTS ON
+                        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
+  target_include_directories(loopk_v4_test PRIVATE ${CMAKE_SOURCE_DIR}/core ${CMAKE_SOURCE_DIR}/abi
+                             ${CMAKE_BINARY_DIR}/rad_include)
+  target_compile_definitions(loopk_v4_test PRIVATE LOOPK_LIB="${RAD_PLUGIN_OUT}/kernels/loopk.so")
+  add_dependencies(loopk_v4_test loopk)
+  add_test(NAME loopk_v4_test COMMAND loopk_v4_test)
+  set_tests_properties(loopk_v4_test PROPERTIES LABELS gpu SKIP_RETURN_CODE 77 RUN_SERIAL TRUE
+                       TIMEOUT 300 ENVIRONMENT "${RAD_TEST_CARD_ENV}")
 endif()

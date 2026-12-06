@@ -48,6 +48,7 @@ struct EntryArgs {
     uint32_t n, hc;
     uint32_t a_ld, m_ld, cat_ld, h_ld;
     float    eps;
+    uint32_t rms_match;
 };
 
 template <bool CHAIN>
@@ -85,6 +86,23 @@ __device__ __forceinline__ void entry_body(const EntryArgs& P, float* sa, float*
     uint16_t* hr = P.h + (size_t)row * P.h_ld;
     const float* ws = P.w_s + (size_t)s * P.n;
     const float* gs = P.gs + (size_t)s * P.n;
+    /* v4: s_hat's own RMS, a third sum in the same order, over u * w_s. */
+    float sc = rms_a;
+    if (P.rms_match) {
+        float acc_u = 0.0f;
+        for (uint32_t k = t; k < P.n; k += kThreads) {
+            const float uw = (bf2f(mr[k]) * im) * ws[k];
+            acc_u = acc_u + uw * uw;
+        }
+        __syncthreads();                       /* every thread has read sa[0] and sm[0] */
+        sa[t] = acc_u;
+        __syncthreads();
+        for (uint32_t st = kThreads / 2; st > 0; st >>= 1) {
+            if (t < st) sa[t] = sa[t] + sa[t + st];
+            __syncthreads();
+        }
+        sc = rms_a / sqrtf(sa[0] * inv_n + P.eps);
+    }
     for (uint32_t k = t; k < P.n; k += kThreads) {
         const float av = bf2f(ar[k]);
         const float mv = bf2f(mr[k]);
@@ -92,7 +110,7 @@ __device__ __forceinline__ void entry_body(const EntryArgs& P, float* sa, float*
         const uint32_t g = s * P.n + k;
         cr[g] = f2bf(u);
         cr[D + g] = f2bf(av * ia);
-        const float s_hat = (u * ws[k]) * rms_a;
+        const float s_hat = (u * ws[k]) * sc;
         hr[g] = f2bf(av + gs[k] * (s_hat - av));
     }
     if (CHAIN) r4d_chain_done();
@@ -106,6 +124,67 @@ __global__ __launch_bounds__(256) void r4dchain_loopk_entry_pre(EntryArgs P) {
     __shared__ float sa[kThreads];
     __shared__ float sm[kThreads];
     entry_body<true>(P, sa, sm);
+}
+
+/* ---------------------------------------------------------------- loop_rms_mix
+ * One block of 256 threads a (row, stream), as loop_entry_pre: the two sums of squares (d, ref)
+ * strided and combined by halving strides, then each thread writes its elements. y may be ref:
+ * every element is read by the thread that writes it, behind the reductions. */
+struct RmsMixArgs {
+    const float*    d;
+    const uint16_t* ref;
+    const float*    g;
+    const float*    k1;
+    uint16_t*       y;
+    uint32_t n, d_ld, ref_ld, y_ld;
+    float    eps;
+};
+
+template <bool CHAIN>
+__device__ __forceinline__ void rms_mix_body(const RmsMixArgs& P, float* sd, float* sr) {
+    if (CHAIN) r4d_chain_wait();
+    const uint32_t t = threadIdx.x;
+    const uint32_t s = blockIdx.x, row = blockIdx.y;
+    const float*    dr = P.d + (size_t)row * P.d_ld + (size_t)s * P.n;
+    const uint16_t* rr = P.ref + (size_t)row * P.ref_ld + (size_t)s * P.n;
+    uint16_t*       yr = P.y + (size_t)row * P.y_ld + (size_t)s * P.n;
+    float acc_d = 0.0f, acc_r = 0.0f;
+    for (uint32_t k = t; k < P.n; k += kThreads) {
+        const float dv = dr[k];
+        const float rv = bf2f(rr[k]);
+        acc_d = acc_d + dv * dv;
+        acc_r = acc_r + rv * rv;
+    }
+    sd[t] = acc_d;
+    sr[t] = acc_r;
+    __syncthreads();
+    for (uint32_t st = kThreads / 2; st > 0; st >>= 1) {
+        if (t < st) {
+            sd[t] = sd[t] + sd[t + st];
+            sr[t] = sr[t] + sr[t + st];
+        }
+        __syncthreads();
+    }
+    const float inv_n = 1.0f / (float)P.n;
+    const float sc = sqrtf(sr[0] * inv_n + P.eps) / sqrtf(sd[0] * inv_n + P.eps);
+    const float* g = P.g + (size_t)s * P.n;
+    const float* k1 = P.k1 ? P.k1 + (size_t)s * P.n : nullptr;
+    for (uint32_t k = t; k < P.n; k += kThreads) {
+        float yv = bf2f(yr[k]);
+        if (k1) yv = yv * k1[k];
+        yr[k] = f2bf(yv + g[k] * (dr[k] * sc));
+    }
+    if (CHAIN) r4d_chain_done();
+}
+__global__ __launch_bounds__(256) void loopk_rms_mix_kernel(RmsMixArgs P) {
+    __shared__ float sd[kThreads];
+    __shared__ float sr[kThreads];
+    rms_mix_body<false>(P, sd, sr);
+}
+__global__ __launch_bounds__(256) void r4dchain_loopk_rms_mix(RmsMixArgs P) {
+    __shared__ float sd[kThreads];
+    __shared__ float sr[kThreads];
+    rms_mix_body<true>(P, sd, sr);
 }
 
 struct ScaleArgs {
@@ -348,12 +427,12 @@ __device__ __forceinline__ void expand_body(const ExpandArgs& P, float (*bs)[kXC
             if (P.y_f32) {
                 float* yp = (float*)P.y + at;
                 float yv = *yp;
-                if (P.k1) yv = yv * P.k1[n];
+                if (P.k1) yv = P.k1[n] == 0.0f ? 0.0f : yv * P.k1[n];
                 *yp = yv + d;
             } else {
                 uint16_t* yp = (uint16_t*)P.y + at;
                 float yv = bf2f(*yp);
-                if (P.k1) yv = yv * P.k1[n];
+                if (P.k1) yv = P.k1[n] == 0.0f ? 0.0f : yv * P.k1[n];
                 *yp = f2bf(yv + d);
             }
         }
@@ -403,7 +482,24 @@ extern "C" int loopk_dev_entry_pre(const RadArgs* a, RadStream stream) {
     P.a_ld = (uint32_t)c.a_ld; P.m_ld = (uint32_t)c.m_ld;
     P.cat_ld = (uint32_t)c.cat_ld; P.h_ld = (uint32_t)c.h_ld;
     P.eps = c.eps;
+    P.rms_match = (uint32_t)c.rms_match;
     return launch1(want_chain(a, c.M) ? r4dchain_loopk_entry_pre : loopk_entry_pre_kernel,
+                   dim3((uint32_t)c.hc, (uint32_t)c.M), P, stream);
+}
+
+extern "C" int loopk_dev_rms_mix(const RadArgs* a, RadStream stream) {
+    LoopkRmsMixCall c{};
+    const int rc = loopk_rms_mix_args(a, &c);
+    if (rc != RAD_OK) return rc;
+    if (!fits32(c.d_ld) || !fits32(c.ref_ld) || !fits32(c.y_ld) || !fits32(c.n * c.hc) ||
+        c.M > 65535)
+        return RAD_E_SHAPE;
+    RmsMixArgs P{};
+    P.d = c.d; P.ref = c.ref; P.g = c.g; P.k1 = c.k1; P.y = c.y;
+    P.n = (uint32_t)c.n;
+    P.d_ld = (uint32_t)c.d_ld; P.ref_ld = (uint32_t)c.ref_ld; P.y_ld = (uint32_t)c.y_ld;
+    P.eps = c.eps;
+    return launch1(want_chain(a, c.M) ? r4dchain_loopk_rms_mix : loopk_rms_mix_kernel,
                    dim3((uint32_t)c.hc, (uint32_t)c.M), P, stream);
 }
 
