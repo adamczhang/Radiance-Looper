@@ -15,6 +15,10 @@ The 2.8 source preview ran 16 simultaneous reasoning requests with Davetha’s Q
 IQ4R-V4, DFlash2 and HC-Cascade v4 on one Radeon AI PRO R9700.
 [One-card profile and verification](../docs/HC-CASCADE.md#verification).
 
+On four Radeon AI PRO R9700s at 128 concurrent requests, Looping raised pass@1 from 42.6%
+to 46.8% on the matched 500-task BigCodeBench Instruct subset at a 4,096-token cap.
+[Four-card configuration and results](../docs/HC-CASCADE.md#bigcodebench-on-four-r9700s).
+
 ## Build from source
 
 These commands use GCC 14, ROCm 10.2, CMake, and Ninja. Adjust `ROCM` to your installation.

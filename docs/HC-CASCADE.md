@@ -89,6 +89,21 @@ The smaller TP1 smoke test with the StillDeadcode IQ8R RTN container also return
 parsed tool calls. A concurrent chat with thinking disabled matched the reply with
 `looper-mode: off`.
 
+## BigCodeBench on four R9700s
+
+The same Davetha IQ4R-V4 DFlash2 model and 0xBakeer FP32 adapter were tested across four TP1
+replicas, 32 slots each, with GPU-RAID0 and one shared 19.07 GiB pinned n-gram table per run.
+The local subset used 500 matched BigCodeBench Instruct tasks and a 4,096-token output cap.
+
+| Looping | Pass@1 | Output tokens | Reasoning tokens/task | Tokens/sec | Wall time | Hit cap (blank) |
+|:---|---:|---:|---:|---:|---:|---:|
+| Off | 42.6% (213/500) | 921,344 | 1,106 | 4,390 | 209.9 s | 54 (35) |
+| On | 46.8% (234/500) | 774,377 | 876 | 3,005 | 257.7 s | 21 (14) |
+
+The elapsed request run starts after loading and is timed separately from grading. Output tokens
+include reasoning. Looping solved 21 more tasks, used 16% fewer output tokens, and reduced
+aggregate throughput by 31.5%. [GPU-RAID0 benchmark setup and task selection](https://github.com/adamczhang/GPU-RAID0/blob/main/docs/bigcodebench.md)
+
 ## Run the 16-request check
 
 With the server running, use Python 3 to send the arithmetic prompts together. The script
