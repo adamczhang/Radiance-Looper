@@ -188,6 +188,43 @@ void test_expand_overwrite(int64_t M) {
     same(w, got, hy);
 }
 
+void test_cascade_hop2(const RadKernelInfo* expand) {
+    Dev dt, dw, db, dy, di, ds;
+    std::vector<float> rank(65, 0.0f);
+    rank[0] = 2.0f;
+    rank[64] = 0.0f;  // sigmoid(0) = 1/2
+    dt.up(rank);
+    std::vector<float> w(2 * n * 32, 0.0f);
+    w[0] = 1.0f;
+    w[n * 32] = -1.0f;
+    dw.up(w);
+    std::vector<float> gate(2 * n + 1, 0.5f);
+    gate.back() = 0.0f;
+    db.up(gate);
+    std::vector<uint16_t> stream(D, rad_f32_to_bf16(4.0f));
+    dy.up(stream);
+    if (launch(expand, {mat(dt.p, RAD_F32, 1, 65), vec(dw.p, RAD_F32, w.size()),
+                        vec(db.p, RAD_F32, gate.size()), mat(dy.p, RAD_BF16, 1, D), none(), none()},
+                        {RAD_INT("M", 1), RAD_INT("mode", 2)}) < 0) ++g_fail;
+    stream[2 * n] = rad_f32_to_bf16(4.5f);
+    stream[3 * n] = rad_f32_to_bf16(3.5f);
+    same("HC-Cascade hop-2 injection touches only lanes 2 and 3", dy.down<uint16_t>(), stream);
+
+    std::vector<float> delta(256 * 16, 0.0f);
+    delta[7 * 16] = 0.001f;
+    dw.up(delta);
+    /* A delta smaller than BF16's step at this logit still selects expert 7 first. */
+    dy.up(std::vector<uint16_t>(256, rad_f32_to_bf16(1.0f)));
+    di.up(std::vector<int32_t>(8, -1));
+    ds.up(std::vector<uint16_t>(8, 0));
+    if (launch(expand, {mat(dt.p, RAD_F32, 1, 16), vec(dw.p, RAD_F32, delta.size()), none(),
+                        mat(dy.p, RAD_BF16, 1, 256), mat(di.p, RAD_I32, 1, 8),
+                        mat(ds.p, RAD_BF16, 1, 8)},
+                        {RAD_INT("M", 1), RAD_INT("mode", 3)}) < 0) ++g_fail;
+    same("HC-Cascade hop-2 top-k retains FP32 router deltas",
+         di.down<int32_t>(), std::vector<int32_t>{7, 0, 1, 2, 3, 4, 5, 6});
+}
+
 }  /* namespace */
 
 int main() {
@@ -216,6 +253,10 @@ int main() {
             test_expand_overwrite(M);
         }
     }
+    g_chain = false;
+    const auto* cascade = lk.row("loopk_cascade_expand");
+    if (!cascade) { printf("HC-Cascade row missing\n"); return 1; }
+    test_cascade_hop2(cascade);
     printf("%d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }

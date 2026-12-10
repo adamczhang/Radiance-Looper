@@ -93,7 +93,8 @@ class Adapter {
 public:
     /* `st_path` is ckpt_final.safetensors; the config is the sibling `<stem>.json` when present
      * (defaults otherwise). Null with `*err` set on any failure. */
-    static std::shared_ptr<const Adapter> open(const std::string& st_path, std::string* err);
+    static std::shared_ptr<const Adapter> open(const std::string& st_path, std::string* err,
+                                               bool cascade = false);
     ~Adapter();
 
     bool       has(const std::string& name) const { return idx_.count(name) != 0; }
@@ -112,7 +113,11 @@ public:
     int64_t wide(const std::string& pf = "") const;
 
 private:
-    struct Ent { std::vector<int64_t> shape; uint64_t lo = 0, hi = 0; };
+    struct Ent {
+        std::vector<int64_t> shape;
+        uint64_t lo = 0, hi = 0;
+        std::vector<float> expanded;
+    };
     std::string path_;
     Config cfg_;
     std::map<std::string, Ent> idx_;

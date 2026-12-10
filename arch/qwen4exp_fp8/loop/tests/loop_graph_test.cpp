@@ -964,6 +964,51 @@ TEST(looper_guards_refuse_adapters_the_looper_would_serve_wrong) {
     }
 }
 
+
+TEST(cascade_v4_keeps_the_stock_graph_for_inactive_rows_and_uses_no_extra_kv) {
+    const char* adapter = std::getenv("HC_CASCADE_TEST_ADAPTER");
+    if (!adapter || !*adapter) SKIP("no adapter (HC_CASCADE_TEST_ADAPTER)");
+    Env loop("off", 1);
+    Q4 q;
+    RadBuildCtx ctx = q4_ctx(0, 1);
+    RadBuilder stock;
+    iqr_like(&stock);
+    REQUIRE_EQ(qwen4exp_fp8::declare(&stock, q.meta(), &ctx), RAD_OK);
+    auto plain = kit(stock, {1, 1}, {}, 32);
+    const auto stock_step = run_passes(stock, qwen4exp_fp8::step, {plain.get()}, 0, 1);
+
+    setenv("RADIANCE_HC_CASCADE_ADAPTER", adapter, 1);
+    RadBuilder adapted;
+    iqr_like(&adapted);
+    const int declared = qwen4exp_fp8::declare(&adapted, q.meta(), &ctx);
+    unsetenv("RADIANCE_HC_CASCADE_ADAPTER");
+    REQUIRE_EQ(declared, RAD_OK);
+    CHECK_EQ(adapted.binds.size(), stock.binds.size());
+
+    auto batch = kit(adapted, {1, 1}, {}, 32);
+    const auto inactive = run_passes(adapted, qwen4exp_fp8::step, {batch.get()}, 0, 1);
+    CHECK_EQ(issue_hash(inactive), issue_hash(stock_step));
+
+    const uint8_t reasoning[] = {1, 0};
+    batch->b.reasoning_h = reasoning;
+    const auto active = run_passes(adapted, qwen4exp_fp8::step, {batch.get()}, 0, 1);
+    CHECK(active[0]->step_fail.empty());
+    CHECK(lint_step(adapted, view(active)).empty());
+    const RadCtx& trace = *active[0];
+    int routers = 0, second_hops = 0;
+    for (const auto& op : trace.issues) {
+        if (adapted.ops[op.op - 1].op != "hc_cascade_expand") continue;
+        CHECK_EQ(op.n, 1);
+        for (const auto& param : adapted.ops[op.op - 1].p) {
+            if (param.key != "mode") continue;
+            routers += param.ival == 0;
+            second_hops += param.ival == 3;
+        }
+    }
+    CHECK_EQ(routers, 28);
+    CHECK_EQ(second_hops, 16);
+}
+
 #endif  /* !LOOP_GRAPH_STOCK */
 
 int main(int argc, char** argv) {

@@ -19,6 +19,8 @@ The README ([`.github/README.md`](../.github/README.md)) has the full revisions,
 With no adapter, or one pass, nothing of it is declared or issued: the plugin's program is the stock one,
 op for op (`loop_graph_fingerprint`).
 
+[HC-Cascade v4 for Qwen4-35B-A3B](HC-CASCADE.md) uses a phase-gated MoE path.
+
 ## Build
 
 One clone, one standard Radiance build. The loop is part of the `qwen4exp_fp8` plugin and its kernels are
@@ -258,10 +260,10 @@ The vector is Radiance's shipped `data/vectors/qwen4exp-control-vector.{gguf,jso
 | `.github/README.md` | The GitHub front page (GitHub shows it ahead of Radiance's root `README.md`, which stays stock): install, configs, results |
 | `AGENTS.md` | A pointer for coding agents to the two loop docs (the root `README.md` is upstream's) |
 
-Edits to stock files are call sites only, each line marked `LOOP`: the hook member and its calls in
+Baseline 2 uses call sites in stock files, each line marked `LOOP`: the hook member and its calls in
 `rad_block_gdn_q.h`, `rad_block_attn_gated_q.h`, `rad_block_moe_q.h`; the call sites in `qwen4exp_fp8.cpp`; one
-registration line each in `CMakeLists.txt`, `arch/qwen4exp_fp8/CMakeLists.txt` and `tests/CMakeLists.txt`. No
-engine-core file (core, runtime, server, abi) is touched.
+registration line each in `CMakeLists.txt`, `arch/qwen4exp_fp8/CMakeLists.txt` and `tests/CMakeLists.txt`.
+The HC-Cascade branch also changes the scheduler and batch ABI to stage reasoning-phase rows.
 
 ## Tests
 
@@ -283,7 +285,7 @@ without them `loop_module_test` skips.
 
 ## Separation check
 
-`tools/loop-separation-check.sh` enforces that the loop stays a plugin that could leave this tree:
+Run `tools/loop-separation-check.sh` from Baseline 2 to verify its standalone plugin layout:
 
 1. `git diff <base>..HEAD` (base: Radiance 2.6.0, upstream commit `63965a4e`, tag `v2.6.0`) touches only the allowed
    paths; every line added to a stock file carries a `LOOP` marker; it prints each file's changed-line counts.

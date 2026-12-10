@@ -3669,6 +3669,10 @@ const RadBatch* Scheduler::step_next_locked() {
          * that cannot rewind decides at commit whether the next step may speculate; one that can,
          * or no grammar, keeps its answer. */
         if (!e.produces_token || !r.speculation_fixed) return nullptr;
+        /* Until the reasoning phase has ended, the next graph depends on the accepted tokens.
+         * The host must commit the previous step before it stages that graph. */
+        if (builder_.reasoning_rows_on() && r.sp.reasoning.known() && r.reasoning_end < 0)
+            return nullptr;
         /* --draft-suffix: a sequence whose history ended in a recurring pattern at the last commit
          * is likely to continue it; its next step is built after the commit, where the lookup can
          * read the committed end (a step issued ahead is made on the card from the head's drafts). */
@@ -3873,7 +3877,7 @@ int Scheduler::commit(StepResult& res) {
                  * that generates computes the prompt's last tokens itself and samples there. */
             } else if (e.produces_token && res.token) {
                 if (!s.first_tok_us) s.first_tok_us = mono_us();
-                r.output.push_back(res.token[i]);
+                r.append_output(res.token[i]);
                 const TokenLogprobs* lp =
                     res.lp && res.first_row[i] >= 0 && r.sp.n_probs >= 0
                         ? &res.lp[res.first_row[i]] : nullptr;
@@ -3925,7 +3929,7 @@ int Scheduler::commit(StepResult& res) {
                 if (room <= 0) return;
                 --room;
                 if (!s.first_tok_us) s.first_tok_us = mono_us();
-                r.output.push_back(t);
+                r.append_output(t);
                 const TokenLogprobs* lp =
                     res.lp && res.first_row[i] >= 0 && r.sp.n_probs >= 0
                         ? &res.lp[res.first_row[i] + j] : nullptr;

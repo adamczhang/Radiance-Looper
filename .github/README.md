@@ -23,6 +23,12 @@ endorsed by the Radiance authors, alesha-pro, Jason Titus, davetha or Qwen.
 - **Agents**: start with this file, then [`docs/LOOP.md`](../docs/LOOP.md). The root `README.md` is upstream
   Radiance's and knows nothing of the loop.
 
+## HC-Cascade v4 for Qwen4-35B-A3B
+
+The `qwen4-hc-cascade` branch supports 0xBakeer's reasoning-phase MoE adapter on TP1 gfx12.
+Build the engine and plugins together to pick up the reasoning-row batch ABI.
+[Setup and runtime behavior](../docs/HC-CASCADE.md)
+
 ## The exact models
 
 Every result here was measured with these files and no others. The download step (step 4) pins the same revisions.
@@ -644,8 +650,8 @@ Accuracy, in short:
 
 ## How the loop stays separate from Radiance
 
-The loop can leave this tree as a standalone plugin at any time, and
-[`tools/loop-separation-check.sh`](../tools/loop-separation-check.sh) enforces it.
+Baseline 2 can run as a standalone plugin with a stock engine.
+[`tools/loop-separation-check.sh`](../tools/loop-separation-check.sh) checks that layout on Baseline 2.
 
 - **Own files**: `arch/qwen4exp_fp8/loop/` (the loop module, adapter reader, tests), `plugin/loopk/` (kernels),
   `arch/common/rad_loop_hook.h` (the hook type), `docs/LOOP.md`, `tools/loop-export/` (the adapter export), the

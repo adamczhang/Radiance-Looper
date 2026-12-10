@@ -349,13 +349,15 @@ Adapter::~Adapter() {
     if (map_) munmap(map_, map_len_);
 }
 
-std::shared_ptr<const Adapter> Adapter::open(const std::string& st_path, std::string* err) {
+std::shared_ptr<const Adapter> Adapter::open(const std::string& st_path, std::string* err,
+                                             bool cascade) {
     auto fail = [&](const std::string& m) {
         if (err) *err = m;
         return std::shared_ptr<const Adapter>();
     };
     std::lock_guard<std::mutex> lk(g_mu);
-    if (auto it = g_open.find(st_path); it != g_open.end())
+    const std::string cache_key = cascade ? "cascade:" + st_path : st_path;
+    if (auto it = g_open.find(cache_key); it != g_open.end())
         if (auto sp = it->second.lock()) return sp;
 
     const int fd = ::open(st_path.c_str(), O_RDONLY | O_CLOEXEC);
@@ -389,16 +391,38 @@ std::shared_ptr<const Adapter> Adapter::open(const std::string& st_path, std::st
         if (!dt || !sh || !of || of->arr.size() != 2) return fail(st_path + ": bad entry " + kv.first);
         /* G5: the adapter is F32 throughout. A bf16 re-save used to be skipped tensor by tensor,
          * which reads slot terms as absent and in_proj_a/b / the router as zero: silently wrong. */
-        if (dt->str != "F32")
+        const bool bf16 = cascade && dt->str == "BF16";
+        if (dt->str != "F32" && !bf16)
             return fail(st_path + ": tensor " + kv.first + " is " + dt->str +
                         "; the adapter must be F32 throughout (a re-save in another dtype?) (G5)");
         Ent e;
-        int64_t n = 1;
-        for (const JVal& d : sh->arr) { e.shape.push_back((int64_t)d.num); n *= (int64_t)d.num; }
+        uint64_t n = 1;
+        const uint64_t bytes = bf16 ? 2 : 4;
+        for (const JVal& d : sh->arr) {
+            if (d.kind != JVal::Num || !std::isfinite(d.num) || d.num < 1 ||
+                d.num > (double)(data_len / bytes) || std::trunc(d.num) != d.num ||
+                n > data_len / bytes / (uint64_t)d.num)
+                return fail(st_path + ": invalid shape for " + kv.first);
+            e.shape.push_back((int64_t)d.num);
+            n *= (uint64_t)d.num;
+        }
+        for (const auto& offset : of->arr)
+            if (offset.kind != JVal::Num || !std::isfinite(offset.num) || offset.num < 0 ||
+                offset.num > (double)data_len || std::trunc(offset.num) != offset.num)
+                return fail(st_path + ": invalid offset for " + kv.first);
         e.lo = (uint64_t)of->arr[0].num;
         e.hi = (uint64_t)of->arr[1].num;
-        if (e.hi < e.lo || e.hi > data_len || (e.hi - e.lo) != (uint64_t)n * 4 || (e.lo & 3))
+        if (e.hi < e.lo || (e.hi - e.lo) != n * bytes || (e.lo % bytes))
             return fail(st_path + ": tensor " + kv.first + " has offsets that do not match its shape");
+        if (bf16) {
+            e.expanded.resize(n);
+            for (uint64_t i = 0; i < n; ++i) {
+                uint16_t word;
+                std::memcpy(&word, ad->data0_ + e.lo + 2 * i, sizeof(word));
+                const uint32_t bits = (uint32_t)word << 16;
+                std::memcpy(&e.expanded[i], &bits, sizeof(bits));
+            }
+        }
         ad->idx_.emplace(kv.first, std::move(e));
     }
     if (ad->idx_.empty()) return fail(st_path + ": no F32 tensors");
@@ -415,6 +439,27 @@ std::shared_ptr<const Adapter> Adapter::open(const std::string& st_path, std::st
         JParser cp{ text.data(), text.data() + text.size() };
         const JVal croot = cp.val();
         if (!cp.ok || croot.kind != JVal::Obj) return fail(js + ": not JSON");
+        if (cascade) {
+            const auto* version = croot.find("version");
+            if (!version || version->str != "hc-cascade-v4.0")
+                return fail(js + ": expected hc-cascade-v4.0");
+            const std::pair<const char*, double> expected[] = {
+                {"num_hidden_layers",40}, {"hidden_size",2048}, {"hc_count",4}, {"num_experts",256},
+                {"top_k",8}, {"router_refine_start",12}, {"router_refine_end",40}, {"hop2_start",12},
+                {"hop2_end",28}, {"router_refine_rank",16}, {"router_max_logit_delta",2},
+                {"hop2_query_rank",64}, {"hop2_router_rank",16}, {"hop2_out_rank",32}, {"rms_eps",1e-6},
+            };
+            for (const auto& item : expected) {
+                const auto* v = croot.find(item.first);
+                if (!v || v->kind != JVal::Num || v->num != item.second)
+                    return fail(js + ": unsupported " + item.first);
+            }
+            const auto* lanes = croot.find("hop2_target_lanes");
+            if (!lanes || lanes->arr.size() != 2 || lanes->arr[0].num != 2 || lanes->arr[1].num != 3)
+                return fail(js + ": expected injection lanes 2 and 3");
+            g_open[cache_key] = ad;
+            return ad;
+        }
         const JVal* lc = croot.find("loop_config");
         if (!lc || lc->kind != JVal::Obj) lc = &croot;
         /* With a `blocks` list each block states its core and passes; without one, the top level
@@ -446,7 +491,7 @@ std::shared_ptr<const Adapter> Adapter::open(const std::string& st_path, std::st
 
     /* The slot cap's override (Config::t_max): 3 is Strata's rule. */
     if (const char* e = std::getenv("RADIANCE_LOOP_TMAX"); e && *e) ad->cfg_.t_max = std::atoi(e);
-    g_open[st_path] = ad;
+    g_open[cache_key] = ad;
     return ad;
 }
 
@@ -463,7 +508,8 @@ TensorView Adapter::get_unmarked(const std::string& name) const {
     TensorView v;
     auto it = idx_.find(name);
     if (it == idx_.end()) return v;
-    v.data = (const float*)(data0_ + it->second.lo);
+    v.data = it->second.expanded.empty()
+        ? reinterpret_cast<const float*>(data0_ + it->second.lo) : it->second.expanded.data();
     v.shape = it->second.shape;
     return v;
 }

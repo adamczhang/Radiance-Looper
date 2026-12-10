@@ -45,7 +45,7 @@
 
 #include <cstdint>
 
-enum { LOOPK_N_OPS = 5 };
+enum { LOOPK_N_OPS = 5, LOOPK_N_CASCADE = 3 };
 enum { LOOPK_SITE_OUTS = 3, LOOPK_SITE_MAX_R = 128, LOOPK_SITE_THREADS = 1024 };
 
 /* Strides in elements. */
@@ -125,3 +125,7 @@ extern "C" int loopk_dev_lora_site(const RadArgs* a, RadStream s);
 extern "C" int loopk_dev_expand(const RadArgs* a, RadStream s);
 extern "C" int loopk_dev_entry_pre(const RadArgs* a, RadStream s);
 extern "C" int loopk_dev_scale_cols(const RadArgs* a, RadStream s);
+
+int loopk_dev_cascade_norm(const RadArgs* a, RadStream stream);
+int loopk_dev_cascade_shrink(const RadArgs* a, RadStream stream);
+int loopk_dev_cascade_expand(const RadArgs* a, RadStream stream);

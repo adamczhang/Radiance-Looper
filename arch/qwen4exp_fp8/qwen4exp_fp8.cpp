@@ -168,6 +168,7 @@ static const char* src_l(Names& nm, bool gguf, const char* pre, long long l,
 }
 
 #include "loop/loop_qwen4exp.h"   /* LOOP: the looped adapter's types (docs/LOOP.md) */
+#include "loop/cascade.h"
 struct Model {
     Names          nm{""};
     Geom           g{};
@@ -311,6 +312,7 @@ struct Model {
     int      tap_layer[MAX_TAPS] = {};
     rad_buf  b_dfsrc = 0;                 /* [max_tok, n_taps * n_embd] */
     rad_op   op_tap = 0;
+    Cascade     cascade;
     Loop        loop;     /* LOOP: off (the default) is the stock model */
 };
 
@@ -323,6 +325,7 @@ static bool hc_wread_on() {
 
 static Model g_model[MAX_SLOTS];
 #include "loop/loop_qwen4exp.inc.h"   /* LOOP: the loop's declare and step */
+#include "loop/cascade.inc.h"
 
 /* The n-gram table's row count, by prime search.
  *
@@ -579,6 +582,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * pin. The copy is read only by a step's memcpys, and no step runs across a declare. */
     if (m.pipe_cu_h) rad_dev_free(m.pipe_cu_h, RAD_MEM_HOST_PINNED);
     loop_release(m);                  /* LOOP: and the last declare's adapter upload */
+    if (m.cascade.device_weights) rad_dev_free(m.cascade.device_weights, RAD_MEM_DEVICE);
     m = Model{};
     m.nm = Names(ctx->scope ? ctx->scope : "");
     Names& nm = m.nm;
@@ -1069,6 +1073,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     m.media = VisionTower::present(meta) && ctx->max_enc_patches > 0;   /* LOOP: early, for loop_resolve */
     RAD_ARCH_TRY(loop_resolve(b, ctx, m));   /* LOOP: whether this declare loops */
+    RAD_ARCH_TRY(cascade_resolve(ctx, m));
     /* ---- buffers. */
     const int64_t q_dim    = g.q_dim();
     const int64_t kv_dim   = g.kv_dim();
@@ -2019,6 +2024,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * arena with every buffer above. Its weight groups start past every text layer and the MTP
      * head. */
     RAD_ARCH_TRY(loop_declare(b, ctx, m));   /* LOOP: the passes, after every layer is final */
+    RAD_ARCH_TRY(cascade_declare(b, ctx, m));
     if (m.media) RAD_ARCH_TRY(m.vit.declare(b, meta, ctx, nm, g.n_embd, (int)g.n_layer + 64));
     return RAD_OK;
 }
@@ -2322,8 +2328,12 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
         wdefer(l.hc_mix);
         if (!wfuse) dbg_resid(c, (int)li, "mix", g.n_embd, m.b_h, m.a_x.x);
         rd(l.hc_ffn);
-        l.mlp.step(c, batch);
-        wdefer(l.hc_ffn);
+        if (m.cascade.adapter && batch->reasoning_h && li >= kCascadeStart)
+            cascade_ffn(c, m, batch, (int)li);
+        else {
+            l.mlp.step(c, batch);
+            wdefer(l.hc_ffn);
+        }
         /* The request's control vector, on the stream the write just finished. */
         if (l.proj.steered()) wflush();
         l.proj.step(c, batch, 0, T);
@@ -2380,7 +2390,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
     }
 
     const int32_t* pcu = pipe_bounds(c, batch, m);
-    if (pipelined(m, T)) step_pipelined(c, batch, m, pcu);
+    if ((!m.cascade.adapter || !batch->reasoning_h) && pipelined(m, T))
+        step_pipelined(c, batch, m, pcu);
     else                 step_serial(c, batch, m, pcu);
 
     m.mixer.read_pieces(c, T);

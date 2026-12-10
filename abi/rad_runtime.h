@@ -389,6 +389,8 @@ typedef struct RadBatch {
      * Count is zero without such an encoder; pointers are null without media rows. */
     int32_t        n_mm_aux;
     const void*    mm_aux[RAD_ENCODER_MAX_AUX];
+    /* Host mask for a reasoning-aware architecture, indexed by token row. Null for stock passes. */
+    const uint8_t* reasoning_h;
 } RadBatch;
 
 /* What a generator pass carries beside the step batch's own fields, which keep their meanings:

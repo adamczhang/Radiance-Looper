@@ -16,6 +16,9 @@ const RadParamSpec kScaleParams[] = { PI("M"), PI("n"), PS("dtype") };
 const RadParamSpec kSiteParams[] = { PI("M"), PI("K"), PI("R"), PS("dtype") };
 const RadParamSpec kExpandParams[] = { PI("M"), PI("N"), PI("R"), PS("dtype") };
 const RadParamSpec kRmsMixParams[] = { PI("M"), PI("n"), PI("hc"), PF("eps"), PS("dtype") };
+const RadParamSpec kCascadeNormParams[] = { PI("M"), PI("K"), PI("groups"), PF("eps"), PF("wadd") };
+const RadParamSpec kCascadeShrinkParams[] = { PI("M"), PI("K"), PI("R"), PI("gate") };
+const RadParamSpec kCascadeExpandParams[] = { PI("M"), PI("mode") };
 #undef PI
 #undef PF
 #undef PS
@@ -64,7 +67,17 @@ const RadOperandSpec kRmsMixOperands[] = {
     { "y",   RAD_OPD_INOUT, 0 },
 };
 
-const RadOpSchema kSchemas[LOOPK_N_OPS] = {
+const RadOperandSpec kCascadeNormOperands[] = {
+    {"x", RAD_OPD_IN, 0}, {"gain", RAD_OPD_WEIGHT, 1}, {"y", RAD_OPD_OUT, 0},
+};
+const RadOperandSpec kCascadeShrinkOperands[] = {
+    {"x", RAD_OPD_IN, 0}, {"matrix", RAD_OPD_IN, 0}, {"y", RAD_OPD_OUT, 0},
+};
+const RadOperandSpec kCascadeExpandOperands[] = {
+    {"x", RAD_OPD_IN, 0}, {"matrix", RAD_OPD_IN, 0}, {"extra", RAD_OPD_IN, 1},
+    {"y", RAD_OPD_INOUT, 0}, {"ids", RAD_OPD_OUT, 1}, {"scores", RAD_OPD_OUT, 1},
+};
+const RadOpSchema kSchemas[LOOPK_N_OPS + LOOPK_N_CASCADE] = {
     { "loop_entry_pre", kEntryParams, 6, kEntryOperands, 6,
       "The looped adapter's workspace-entry norms and state mix over [M, hc*n] rows of hc streams "
       "of n: rms_x[s] = sqrt(mean(x[s]^2) + eps) per row and stream for x in {anchor, m}; cat = "
@@ -94,6 +107,12 @@ const RadOpSchema kSchemas[LOOPK_N_OPS] = {
       "sqrt(mean(ref[s]^2) + eps) / sqrt(mean(d[s]^2) + eps); y = bf16(y * k1 + g * (d * sc)). "
       "d f32, ref and y bf16 (y may be ref), g and k1 [hc*n] f32 (k1 1 where absent); sums of "
       "squares in a fixed order (loopk.hip), f32 arithmetic." },
+    { "hc_cascade_norm", kCascadeNormParams, 5, kCascadeNormOperands, 3,
+      "HC-Cascade grouped RMS normalization, with optional base norm gain and BF16 rounding." },
+    { "hc_cascade_shrink", kCascadeShrinkParams, 4, kCascadeShrinkOperands, 3,
+      "HC-Cascade FP32 low-rank projection with SiLU except on the optional scalar gate column." },
+    { "hc_cascade_expand", kCascadeExpandParams, 2, kCascadeExpandOperands, 6,
+      "HC-Cascade first-router delta, hop-2 query or lane injection, or FP32 hop-2 expert selection." },
 };
 
 const RadConstraint kEntryC[] = {
@@ -153,9 +172,9 @@ const RadPluginInfo kInfo = {
 
 }  /* namespace */
 
-int loopk_schema_count() { return LOOPK_N_OPS; }
+int loopk_schema_count() { return LOOPK_N_OPS + LOOPK_N_CASCADE; }
 const RadOpSchema* loopk_schema_at(int i) {
-    return i >= 0 && i < LOOPK_N_OPS ? &kSchemas[i] : nullptr;
+    return i >= 0 && i < loopk_schema_count() ? &kSchemas[i] : nullptr;
 }
 
 RadKernelInfo loopk_row(int op, RadLaunchFn launch, const char* name, int domain) {
@@ -193,6 +212,9 @@ RadKernelInfo loopk_row(int op, RadLaunchFn launch, const char* name, int domain
         r.shape = "any M, n and hc <= 8";
         r.constraints = kEntryC;
         r.n_constraints = (int)(sizeof kEntryC / sizeof kEntryC[0]);
+    } else if (op >= LOOPK_N_OPS) {
+        r.computes = "FP32 HC-Cascade v4 adaptation";
+        r.shape = "Qwen4-35B-A3B";
     } else {
         r.computes = "bf16 rows times an f32 column vector, or a copy";
         r.shape = "any M and n";
@@ -411,7 +433,7 @@ extern "C" const RadPluginInfo* rad_plugin_info(void) { return &kInfo; }
 /* A mixed library: device rows first, their host references behind. A build without a gfx12
  * target (LOOPK_WITH_DEVICE unset, plugin/loopk/CMakeLists.txt) has the host rows alone. */
 #ifdef LOOPK_WITH_DEVICE
-enum { LOOPK_N_DEV = LOOPK_N_OPS };
+enum { LOOPK_N_DEV = LOOPK_N_OPS + LOOPK_N_CASCADE };
 #else
 enum { LOOPK_N_DEV = 0 };
 #endif
@@ -428,6 +450,9 @@ extern "C" const RadKernelInfo* rad_kernel_at(int i) {
         loopk_row(2, loopk_dev_lora_site,  "loopk_lora_site",      RAD_DOMAIN_DEVICE),
         loopk_row(3, loopk_dev_expand,     "loopk_expand",         RAD_DOMAIN_DEVICE),
         loopk_row(4, loopk_dev_rms_mix,    "loopk_rms_mix",        RAD_DOMAIN_DEVICE),
+        loopk_row(5, loopk_dev_cascade_norm, "loopk_cascade_norm", RAD_DOMAIN_DEVICE),
+        loopk_row(6, loopk_dev_cascade_shrink, "loopk_cascade_shrink", RAD_DOMAIN_DEVICE),
+        loopk_row(7, loopk_dev_cascade_expand, "loopk_cascade_expand", RAD_DOMAIN_DEVICE),
 #endif
         loopk_row(0, loopk_ref_entry_pre,  "ref_loopk_entry_pre",  RAD_DOMAIN_HOST),
         loopk_row(1, loopk_ref_scale_cols, "ref_loopk_scale_cols", RAD_DOMAIN_HOST),
@@ -442,4 +467,4 @@ extern "C" int rad_kernel_concurrent(int i) { return i >= 0 && i < LOOPK_N_DEV ?
 /* Every device row has a chained form (loopk.hip, r4dchain_*), and each waits in r4d_chain_wait,
  * which empties the scalar data cache behind its acquire: 2 (RadKernelChainFn). A library that
  * answered 1 would keep the packet processor's acquire on every chained packet of the engine. */
-extern "C" int rad_kernel_chain(int i) { return i >= 0 && i < LOOPK_N_DEV ? 2 : 0; }
+extern "C" int rad_kernel_chain(int i) { return i >= 0 && i < LOOPK_N_DEV && i < LOOPK_N_OPS ? 2 : 0; }
