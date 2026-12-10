@@ -836,6 +836,22 @@ struct Request {
     std::vector<int32_t> prompt;
     std::vector<int32_t> output;
     SamplingParams       sp;
+    /* The generated-token interval that takes the reasoning graph. Track committed tokens
+     * only, so rejected speculative branches cannot move its boundaries. */
+    int64_t              reasoning_start = -1;
+    int64_t              reasoning_end = -1;
+    ReasoningCount       reasoning_state;
+    void append_output(int32_t token) {
+        if (sp.reasoning.known()) {
+            if (output.empty()) reasoning_state.start(sp.reasoning);
+            const auto i = (int64_t)output.size();
+            reasoning_state.push(sp.reasoning, token);
+            if (reasoning_state.inside() && reasoning_start < 0) reasoning_start = i;
+            if (reasoning_state.st == ReasoningCount::Done && reasoning_end < 0)
+                reasoning_end = i;
+        }
+        output.push_back(token);
+    }
     int32_t              max_tokens = 0;
     std::vector<std::string> stop;
     /* Generate past the end-of-text token, up to max_tokens, so the output length is fixed (for

@@ -1294,6 +1294,7 @@ add_test(NAME vendor_sums
          COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/vendor_sums.sh ${CMAKE_SOURCE_DIR})
 set_tests_properties(vendor_sums PROPERTIES LABELS "unit" TIMEOUT ${RAD_TEST_TIMEOUT})
 
+include(${CMAKE_SOURCE_DIR}/arch/qwen4exp_fp8/loop/tests/loop_tests.cmake)   # LOOP: docs/LOOP.md
 # ================================================================== tiers
 #
 # `fast` goes on every test registered above that carries none of slow, gpu, oot, perf, e2e and
