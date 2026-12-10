@@ -1,9 +1,8 @@
 # Radiance Looper
 
-Radiance Looper runs looped-layer adapters on [Radiance](https://codeberg.org/StillDeadcode/radiance) 2.6.0, the
-C++/HIP inference server for AMD GPUs. An adapter makes the model run a block of its middle layers more than once per
-token ("T passes"). The container is not modified, the adapter stays a separate file, and T=1 is exactly the stock
-model. Two models are supported:
+Radiance Looper runs adapters on [Radiance](https://codeberg.org/StillDeadcode/radiance) 2.6.0, the C++/HIP
+inference server for AMD GPUs. A looped-layer adapter reruns a block of middle layers for each token. The adapter
+stays in a separate file, and T=1 runs the stock model. The looped-layer baselines cover two models:
 
 | | Qwen3.8-Flash-Next (Baseline 1) | Qwen4-35B-A3B (Baseline 2) |
 |---|---|---|
@@ -16,22 +15,28 @@ model. Two models are supported:
 This repository is a branch of Radiance (releases on `main`, tagged `baseline-N`); it is not affiliated with or
 endorsed by the Radiance authors, alesha-pro, Jason Titus, davetha or Qwen.
 
-- **Branches**: `main` is the release branch; use it. "QFN" in names (`qfn-looper`, `qfn-tp2.yaml`) is short for
-  Qwen3.8-Flash-Next.
-- **Releases**: a major baseline (`baseline-1`, `baseline-2`) ships a prebuilt build as a release asset (gfx1201
-  only, ROCm 10.2); patch releases (`baseline-1.0.1` and later) are source only: build them with step 3.
+- **Branches**. `main` is the stable release branch. Build `qwen4-hc-cascade` for the HC-Cascade source preview.
+  "QFN" is short for Qwen3.8-Flash-Next.
+- **Releases**. The major baseline build format targets gfx1201 and ROCm 10.2. Use the source build steps
+  for the HC-Cascade preview and the patch releases.
 - **Agents**: start with this file, then [`docs/LOOP.md`](../docs/LOOP.md). The root `README.md` is upstream
   Radiance's and knows nothing of the loop.
 
 ## HC-Cascade v4 for Qwen4-35B-A3B
 
-The `qwen4-hc-cascade` branch supports 0xBakeer's reasoning-phase MoE adapter on TP1 gfx12.
-Build the engine and plugins together to pick up the reasoning-row batch ABI.
-[Setup and runtime behavior](../docs/HC-CASCADE.md)
+The `qwen4-hc-cascade` source preview adds 0xBakeer's HC-Cascade v4.0 adapter. The adapter refines
+expert routing and adds a routed-only second MoE hop during reasoning. Attention and Gated DeltaNet
+stay single-pass. Prompt prefill, non-thinking requests, and generation after the reasoning span
+use the stock path.
+
+Verified on one Radeon AI PRO R9700 at 4K context using StillDeadcode's Qwen4 IQ8R container.
+The smoke tests covered BF16 and FP32 adapter files, DFlash2, concurrent thinking and no-thinking
+requests, and a structured tool call. Use the matching ABI 49 engine and plugins from the same
+source build. [Exact inputs, launch config, and verification](../docs/HC-CASCADE.md)
 
 ## The exact models
 
-Every result here was measured with these files and no others. The download step (step 4) pins the same revisions.
+The following tables pin the Baseline 1 and 2 test files. The download step (step 4) uses the same revisions.
 
 ### Qwen3.8-Flash-Next (Baseline 1)
 
