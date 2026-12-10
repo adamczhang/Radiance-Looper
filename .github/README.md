@@ -11,6 +11,10 @@ It adds two opt-in adapter modes. Each model entry chooses its own mode.
 The stock path is available with `looper-mode: off`. Mode selection checks model and adapter
 geometry before execution. Build the engine and plugins together for the fork’s ABI 50.
 
+The 2.8 source preview ran 16 simultaneous reasoning requests with Davetha’s Qwen4-35B-A3B
+IQ4R-V4, DFlash2 and HC-Cascade v4 on one Radeon AI PRO R9700.
+[One-card profile and verification](../docs/HC-CASCADE.md#verification).
+
 ## Build from source
 
 These commands use GCC 14, ROCm 10.2, CMake, and Ninja. Adjust `ROCM` to your installation.
@@ -49,7 +53,7 @@ Put the options under the model entry in `radiance.yaml`. The architecture plugi
 ```yaml
 models:
   qwen4-35b:
-    model: /path/to/qwen4-35b-a3b-iq8r-df2.rad
+    model: /path/to/qwen4-35b-a3b-iq4r-v4-df2.rad
     tp: 1
     plugin-options:
       qwen4exp_fp8:
