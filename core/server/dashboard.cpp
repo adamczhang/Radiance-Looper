@@ -13,6 +13,7 @@
 #include "server.h"
 #include "oai.h"
 #include "dashboard_page.h"
+#include "text/tokenizer.h"
 
 #include "rad_internal.h"
 
@@ -45,13 +46,27 @@ HttpResponse Server::run_job(const HttpRequest& q, HttpResponse (Server::*fn)(co
         jobs_.total_ms.fetch_add(ms, std::memory_order_relaxed);
         jobs_.last_ms.store(ms, std::memory_order_relaxed);
     };
+    struct Guard {
+        std::function<void(bool)> fn;
+        bool armed = true;
+        ~Guard() { if (armed && fn) fn(false); }
+    } guard{ finish, true };
     HttpResponse r = (this->*fn)(q);
     if (!r.streaming()) {
+        guard.armed = false;
         finish(r.status < 400);
         return r;
     }
+    guard.armed = false;
     std::function<void(bool)> prev = std::move(r.on_close);
-    r.on_close = [prev, finish](bool ok) { if (prev) prev(ok); finish(ok); };
+    r.on_close = [prev, finish](bool ok) {
+        struct Done {
+            std::function<void(bool)> f;
+            bool ok;
+            ~Done() { f(ok); }
+        } done{ finish, ok };
+        if (prev) prev(ok);
+    };
     return r;
 }
 
@@ -83,12 +98,10 @@ HttpResponse Server::handle_control_vector(const HttpRequest& req) {
     if (!have) {
         /* 404, like a model the server does not serve: the route exists, this deployment has nothing
          * behind it, and that is what the page tests for before hiding the panel. */
-        ApiError e;
-        e.status  = 404;
-        e.type    = "not_found_error";
-        e.message = "this deployment found no control vector for its model; there is nothing to "
-                    "switch";
-        return error_response(e, req.peer);
+        return error_response(
+            err_not_found("", "this deployment found no control vector for its model; there is "
+                              "nothing to switch"),
+            req.peer);
     }
 
     if (req.method == "POST") {
@@ -146,7 +159,7 @@ bool tune_from_query(const HttpRequest& req, CvecTune* out, std::string* why) {
     }
     if (const auto it = req.query.find("mode"); it != req.query.end()) {
         CvecMode m = CvecMode::Project;
-        if (!control_vector_mode_parse(it->second, &m)) {
+        if (!control_vector_mode_parse(it->second, &m) || m == CvecMode::Cast) {
             *why = "mode must be 'project' or 'add'";
             return false;
         }
@@ -186,7 +199,8 @@ bool tune_from_json(const json& body, CvecTune* out, std::string* why) {
     }
     if (const auto it = body.find("mode"); it != body.end() && !it->is_null()) {
         CvecMode m = CvecMode::Project;
-        if (!it->is_string() || !control_vector_mode_parse(it->get<std::string>(), &m)) {
+        if (!it->is_string() || !control_vector_mode_parse(it->get<std::string>(), &m) ||
+            m == CvecMode::Cast) {
             *why = "mode must be 'project' or 'add'";
             return false;
         }
@@ -252,7 +266,7 @@ HttpResponse Server::handle_control_vectors(const HttpRequest& req) {
         std::string type = req.header("Content-Type");
         type = type.substr(0, type.find(';'));
         while (!type.empty() && type.back() == ' ') type.pop_back();
-        for (char& c : type) c = (char)std::tolower((unsigned char)c);
+        type = ascii_lower(std::move(type));
         CvecTune tune;
         if (upload && type == "application/octet-stream") {
             const auto q = req.query.find("name");
@@ -439,6 +453,10 @@ HttpResponse Server::handle_session_release(const HttpRequest& req) {
     if (label.empty() && id == 0)
         return error_response(err_bad("label", "name the session: DELETE /sessions/<label>, "
                                                "?label=<label> or ?id=<engine id>"), req.peer);
+    if (!label.empty() && id != 0)
+        return error_response(err_bad("id", "specify either label or id, not both"), req.peer);
+    if (utf8_valid_prefix(label) != label.size())
+        return error_response(err_bad("label", "expected valid UTF-8"), req.peer);
     int64_t keep_tokens = 0;
     const std::string keep_s = req.param("keep_tokens");
     if (!keep_s.empty()) {
@@ -456,12 +474,10 @@ HttpResponse Server::handle_session_release(const HttpRequest& req) {
             "declares no cacheable KV group)"), req.peer);
     const std::string who = label.empty() ? "id " + std::to_string(id) : "'" + label + "'";
     if (rc == RAD_E_NOTFOUND) {
-        ApiError e;
-        e.status = 404;
-        e.type = "not_found_error";
-        e.param = label.empty() ? "id" : "label";
-        e.message = "no stored session " + who + "; GET /sessions lists them";
-        return error_response(e, req.peer);
+        return error_response(
+            err_not_found(label.empty() ? "id" : "label",
+                          "no stored session " + who + "; GET /sessions lists them"),
+            req.peer);
     }
     if (rc == RAD_E_STATE) {
         ApiError e;
@@ -562,6 +578,27 @@ HttpResponse Server::handle_stats(const HttpRequest&) {
                                  { "adopt_failed", m.hit_cut_adopt },
                                  { "resumed_below", m.hit_cut_resumed_below } };
         o["hit_cut_tokens"]  = (double)m.hit_cut_tokens;
+        /* Every token of KV given up, as radiance:kv_dropped_tokens_total names it: from vram and
+         * host lose it, vram_to_host moves it, running is a sequence preempted by recompute, hit
+         * is cached prompt computed again for want of a snapshot. Counters; the sampler turns
+         * them into the Performance page's rates. */
+        {
+            json kd = json::object();
+            for (int f = 0; f < kDropFroms; ++f) {
+                json w = json::object();
+                for (int y = 0; y < kDropWhys; ++y) w[drop_why_name(y)] = (double)m.kv_dropped[f][y];
+                kd[drop_from_name(f)] = std::move(w);
+            }
+            kd["running"] = { { "preempt", (double)m.preempted_tokens } };
+            kd["hit"]     = { { "no_snapshot", (double)m.hit_cut_tokens } };
+            o["kv_dropped"] = std::move(kd);
+        }
+        /* And the snapshots, by why (radiance:kv_snapshots_dropped_total). */
+        o["snapshots_dropped"] = { { "retention", m.prefix_ckpt_retired },
+                                   { "store_full", m.prefix_ckpt_lru },
+                                   { "ttl", m.prefix_ckpt_expired },
+                                   { "release", m.prefix_ckpt_released },
+                                   { "dead", m.prefix_ckpt_dead } };
         o["prefill_tps"]     = m.prefill_tps;
         o["decode_tps"]      = m.decode_tps;
         o["draft_accept"]    = m.draft_acceptance;
@@ -643,6 +680,7 @@ HttpResponse Server::handle_stats(const HttpRequest&) {
             j["draft"]     = q.n_draft;
             j["slot"]      = q.slot;
             if (!q.lora.empty()) j["lora"] = q.lora;
+            if (!q.session_id.empty()) j["session_id"] = q.session_id;
             j["age_s"]     = q.age_s;
             if (q.ttft_s >= 0) j["ttft_s"] = q.ttft_s;
             if (q.prefill_s >= 0) j["prefill_s"] = q.prefill_s;

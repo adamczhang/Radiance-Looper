@@ -1,7 +1,3 @@
-/* Derived from libr4d/r4d_chain.h by the libhalo rename transform (2026-10-26);
- * see libhalo/README.md. Op schemas, row names and stored weight layouts are
- * shared with libr4d by design. Everything else in this file is libhalo's own
- * and diverges as it is measured on gfx1151. */
 // halo_chain.h -- a chained launch's wait and completion (RadKernelChainFn, abi/rad_abi.h).
 //
 // Between two dependent kernels on one queue the packet processor waits for the first to finish
@@ -57,13 +53,6 @@ struct HaloChainScope {
     HaloChainScope& operator=(const HaloChainScope&) = delete;
 };
 
-#if !defined(__HIP__)
-/* The host SIMT emulator (tests/halo_emu) compiles some of these sources as C++: no engine record
- * ever reaches a launch there, so a chained form is its plain form. */
-__device__ __forceinline__ void halo_chain_wait() {}
-__device__ __forceinline__ void halo_chain_done() {}
-#else
-
 struct HaloChainRec {
     unsigned long long  magic, target;
     unsigned long long* ctr;
@@ -97,11 +86,19 @@ __device__ __forceinline__ const HaloChainRec* halo_chain_rec() {
 #define HALO_CHAIN_SLOW 16
 #endif
 // The acquire behind a chained wait: the vector caches by the fence, the scalar data cache by
-// hand, which the fence leaves (see the head of this file). Every wave, for the compute unit it
-// runs on.
+// hand, which the fence leaves (see the head of this file). On gfx10 and gfx11 a scalar miss goes
+// on to the GL1, and the fence's vector-path buffer_gl1_inv is not ordered before a scalar load
+// behind it; s_gl1_inv empties the GL1 from the scalar path ahead of s_dcache_inv (see
+// core/device/chain_kernel.h). Every wave, for the compute unit it runs on.
 __device__ __forceinline__ void halo_chain_acquire() {
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
-    asm volatile("s_dcache_inv" ::: "memory");
+#if defined(__GFX12__)
+    asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0" ::: "memory");
+#elif defined(__GFX10__) || defined(__GFX11__)
+    asm volatile("s_gl1_inv\n\ts_dcache_inv\n\ts_waitcnt lgkmcnt(0)" ::: "memory");
+#else
+    asm volatile("s_dcache_inv\n\ts_waitcnt lgkmcnt(0)" ::: "memory");
+#endif
 }
 
 __device__ __forceinline__ void halo_chain_wait() {
@@ -133,4 +130,3 @@ __device__ __forceinline__ void halo_chain_done() {
     if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0)
         __hip_atomic_fetch_add(r->ctr, 1ull, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
 }
-#endif  /* __HIP__ */

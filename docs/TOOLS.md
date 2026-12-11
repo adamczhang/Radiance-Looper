@@ -1,12 +1,12 @@
 # CLI Tools & Recipe Syntax
 
-Radiance installs **8 binaries** plus the `rad-export` helper script (and builds 2 additional test/dev tools). Run `<tool> --help` for full option lists.
+Radiance installs **8 C++ binaries** (plus optional `rad-pdf` when built with `RAD_PDFIUM_DIR`) and the `rad-export` Python helper script, and builds 2 additional test/dev tools. Run `<tool> --help` for full option lists.
 
 ## Installed Tools
 
 | Tool | Purpose |
 |---|---|
-| `rad-info` | Inspect `.rad` container metadata, tensors, vocab, recipes, unreferenced holes, or loaded plugins (`--plugins`) |
+| `rad-info` | Inspect `.rad` container metadata, tensors, vocab, recipes, unreferenced holes, or loaded plugins and their options (`--plugins`) |
 | `rad-convert` | Convert and quantise Hugging Face / GGUF checkpoints (plus vision towers & drafters) into `.rad` containers |
 | `rad-sidecar` | Quantise selected plain weights of an existing `.rad` into a sidecar `.rad` (`weight-sidecar`) |
 | `rad-kbench` | Verify kernel correctness against `libref` and benchmark throughput/bandwidth (`--bench`, `--report`) |
@@ -14,9 +14,10 @@ Radiance installs **8 binaries** plus the `rad-export` helper script (and builds
 | `rad-schemas` | Print and diff op schemas declared by kernel `.so` plugins |
 | `rad-tokcheck` | Validate Radiance's tokenizer against `tokref` and Hugging Face token IDs |
 | `rad-yaml` | Convert pre-2.0 `radiance` CLI flags into a `radiance.yaml` file |
+| `rad-pdf` | *(Optional, when `RAD_PDFIUM_DIR` is set)* Render PDF document parts to images for VLM ingestion |
 | `rad-export` | Python helper script to export a finetuned checkpoint to `.rad` using a stock recipe |
 
-*(Build/test-only tools, not installed: `rad-gbnf-check` for GBNF grammar mask differential checks, `rad-chatparse` for reply/tool parser checks.)*
+*(Build/test-only C++ tools, not installed: `rad-gbnf-check` for GBNF grammar mask differential checks, `rad-chatparse` for reply/tool parser checks. Offline Python utilities in `tools/`: `dashboard_embed.py`, `gen_grapheme_ucd.py`, `gg_mr_forms.py`, `gptoss_prep.py`, `pad_tp.py`, `pad_verify.py`, `vhead.py`.)*
 
 ---
 
@@ -27,7 +28,7 @@ rad-info model.rad                    # summary (arch, tensors, sizes, quant)
 rad-info -v model.rad                 # list every tensor and encoding
 rad-info --meta model.rad             # metadata table
 rad-info --recipe model.rad           # embedded conversion recipe
-rad-info --plugins                    # list all plugins found in $RADIANCE_HOME
+rad-info --plugins                    # list all plugins found in $RADIANCE_HOME, with their options
 rad-info --unreferenced model.rad     # byte ranges reclaimable after --in-place --replace
 ```
 
@@ -44,6 +45,7 @@ rad-convert <input> -o <model.rad> [options]
 **Common flags:**
 - `--recipe FILE` — Quantisation recipe file (see syntax below).
 - `--quant 'PATTERN=QUANTISER:k=v,...'` — Inline rule prepended ahead of `--recipe` (repeatable).
+- `--expert-stats FILE` — Ranks the model's experts for `rank:` recipe rules (below) from a `radiance-expert-stats` JSON (the file `--expert-stats` serves at runtime): its `decode` counts summed per expert over layers, rank 1 the busiest. Required when any rule names a rank.
 - `--list-quantizers` — Print all loaded quantisers and their options.
 - `--draft-model DIR` — Bundle a separate drafter repo (e.g. DFlash2) under `draft.`.
 - `--add FILE` — Merge additional `.safetensors` files (e.g. separate VAE / text encoder).
@@ -58,6 +60,8 @@ rad-convert <input> -o <model.rad> [options]
 
 One rule per line (`#` starts a comment); the **first** glob pattern matching a logical weight name wins. Unmatched weights keep their checkpoint encoding. `$VAR` expands environment variables.
 
+A pattern may instead be `rank:LO-HI` — a **place in the expert order** given by `--expert-stats`, 1-based, negatives from the end (`rank:-128--1` is the coldest tail), `rank:*` the whole order. It matches a routed expert's weights (a name with `_exps.<id>.`) when that expert's rank falls in the range, and nothing else; `rank:LO-HI:GLOB` wants the place **and** a name the glob matches (one expert's gate_up and down share a rank but not their options). Any number of ranges over any parts of the order stores one model at several rates — `--expert-stats` prints what each rule decides and a per-rate summary — and what no rank rule covers is decided by the rules below, like any other weight.
+
 ```text
 # PATTERN                   QUANTISER   KEY=VALUE ...
 *.embed_tokens.weight       cast        dtype=bf16
@@ -66,14 +70,14 @@ One rule per line (`#` starts a comment); the **first** glob pattern matching a 
 *.experts.*.weight          gptq        tcq=4 tcq_code=mad block=1x128 scale=bf16
 ```
 
-**Built-in quantisers (`libquant` + `plugin/exl3quant`):**
+**Built-in quantisers (`libquant`):**
 - `rtn` — Round-to-nearest (`rule=absmax|mx|fixed|search`).
 - `gptq` — Hessian error feedback (`act_order=1`, `tcq_order=1`, `cd=N`, `rescale=1`, `dyn=1`).
 - `gptqsim` — Runs `gptq` and stores decoded plain `bf16` (W16A16 simulation).
 - `awq`, `autoround`, `paroquant` — Activation-aware / learned rounding / Givens rotation quantisers.
 - `ggml` — 19 llama.cpp K-/I-quant and legacy formats (`q4_0`..`q8_0`, `q2_K`..`q6_K`, `iq1_s`..`iq4_xs`).
 - `m2xfp4`, `bf16x12`, `cast` — Specialised formats and plain float casts.
-- `exl3i` (`plugin/exl3quant`) — EXL3-V3 trellis import at any 1/8-bit rate (`mad` codebook).
+- `exl3i` (out-of-tree `exl3quant` plugin) — EXL3-V3 trellis import at any 1/8-bit rate (`mad` codebook).
 
 See `data/recipes/` for production recipes and [`docs/IQR.md`](IQR.md) / [`docs/MOE-W4.md`](MOE-W4.md) for format details.
 
@@ -85,7 +89,10 @@ Quantises a subset of plain weights from an existing `.rad` into a small sidecar
 
 ```sh
 rad-sidecar model.rad -o sidecar.rad --recipe sidecar.recipe
+rad-sidecar model.rad -o adapter.rad --add extra.safetensors   # tensors the container lacks, as stored
 ```
+
+`--add FILE` (repeatable) writes every plain bf16/f16/f32 tensor of a `.safetensors` under its own name, a weight a plugin declares beyond the container's, such as an out-of-tree architecture's adapter. The engine serves such added entries; a sidecar that replaces nothing is not bound to the container it was written from.
 
 ---
 
@@ -100,7 +107,8 @@ rad-kbench --fixture data/kernels.rkb --fixture data/kernels_moe.rkb --bench
 # Test kernels resolved for a specific container
 rad-kbench -m model.rad --op gemm --bench --report report.md
 
-# Record a minimal fixture from a model
+# Record a fixture from a model, or write a sparse metadata-only skeleton container
+rad-kbench -m model.rad --record model.rkb
 rad-kbench -m model.rad --skeleton model.skel.rad
 ```
 
@@ -135,5 +143,6 @@ rad-export /path/to/hf-finetune -o out.rad --recipe data/recipes/q38-27b-iq8r.re
 
 Configured under a model entry in `radiance.yaml`:
 - **`diagnose: DIR`** — Runs the built-in latency, throughput, concurrency and parity measurement suite ([`docs/DIAGNOSE.md`](DIAGNOSE.md)).
+- **`autodiagnose: true`** — Runs automated correctness checks (greedy determinism, op-repeat, op-oracle vs `libref`, prefix cache) and exits ([`docs/DIAGNOSE.md`](DIAGNOSE.md)).
 - **`calib-corpus` / `calib-dir`** — Records activation Hessians/Grams for GPTQ/IQR calibration.
-- **`kld-record` / `kld-eval`** — Measures KL divergence between a reference container and a quantised container.
+- **`kld-record` / `kld-ref`** — Measures KL divergence between a reference container and a quantised container.

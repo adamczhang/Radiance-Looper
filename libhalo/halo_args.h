@@ -1,7 +1,3 @@
-/* Derived from libr4d/r4d_args.h by the libhalo rename transform (2026-10-26);
- * see libhalo/README.md. Op schemas, row names and stored weight layouts are
- * shared with libr4d by design. Everything else in this file is libhalo's own
- * and diverges as it is measured on gfx1151. */
 /* halo_args.h -- how a libhalo entry point reads its arguments.
  *
  * There is no adapter layer. An entry point takes `(const RadArgs*, RadStream)` and returns a
@@ -199,7 +195,7 @@ static inline int halo_trace_on(void) {
     return on;
 }
 static inline int halo_refused(int code, const char* file, int line) {
-    if (halo_trace_on()) std::fprintf(stderr, "[r4d] %s:%d refused -> %d\n", file, line, code);
+    if (halo_trace_on()) std::fprintf(stderr, "[halo] %s:%d refused -> %d\n", file, line, code);
     return code;
 }
 #define HALO_NO(code) halo_refused((code), __FILE__, __LINE__)
@@ -374,9 +370,7 @@ long halo_cfg_ar_ts_min(const RadArgs*);
 int  halo_cfg_prefetch_nb(const RadArgs*);
 void halo_cfg_topk   (const RadArgs*, struct HaloTopkCfg*);
 void halo_cfg_mv     (const RadArgs*, struct HaloMvCfg*);
-/* rmsnorm_quant_i8's decode form: 1 the row's operands in registers before the reductions, 0 the
- * pass-per-read kernel; the row's `reg` axis. */
-int  halo_cfg_rmsq8_reg(const RadArgs*);
+/* Non-AR rmsnorm_quant_i8{,g} live in libgeneric/gen_rmsnorm_quant_i8.hip. */
 
 }  /* extern "C" */
 

@@ -1,5 +1,3 @@
-/* Derived from libr4d/r4d_attn_paged_h128_gqa2w.hip by the libhalo rename transform (2026-10-26),
- * then ported to gfx1151; see libhalo/README.md. */
 // Halo attention dispatch for Gemma 3's sliding-window layers (arch/gemma3, TranslateGemma 27B):
 // head_dim 128, 2 queries per KV head (32 over 16, 16 over 8 at TP2), paged block 16, window 1024
 // (52 of 62 layers). Instantiations of the h128 prefill kernel template with WIN = 1, as
@@ -107,28 +105,21 @@ extern "C" int halo_attn_decode_h128_gqa2w_i8kv(const HaloArgs* a, hipStream_t s
 }
 
 /* ---- the plugin ABI entry points of the decode band */
+#define DEF_HDEC_SCR(name, ...)                                                                    \
+    extern "C" int64_t name(const RadArgs* a) {                                                    \
+        return decode_scratch<B_HEAD_DIM, B_GQA, B_BLOCK_SIZE, B_OPT, 1>(a, ##__VA_ARGS__);        \
+    }
+#define DEF_HDEC(name, fn, ...)                                                                    \
+    extern "C" int name(const RadArgs* a, RadStream s) {                                           \
+        HaloArgs r;                                                                                \
+        const int rc = decode_common<B_HEAD_DIM, B_GQA, B_BLOCK_SIZE, B_OPT, 1>(a, &r, ##__VA_ARGS__); \
+        return rc != RAD_OK ? rc : fn(&r, (hipStream_t)s);                                         \
+    }
 
-extern "C" int64_t halo_rad_attn_decode_h128_gqa2w_scratch(const RadArgs* a) {
-    return decode_scratch<B_HEAD_DIM, B_GQA, B_BLOCK_SIZE, B_OPT, 1>(a);
-}
-extern "C" int halo_rad_attn_decode_h128_gqa2w_fp8(const RadArgs* a, RadStream s) {
-    HaloArgs r;
-    int rc = decode_common<B_HEAD_DIM, B_GQA, B_BLOCK_SIZE, B_OPT, 1>(a, &r);
-    if (rc != RAD_OK) return rc;
-    return halo_attn_decode_h128_gqa2w_fp8kv(&r, (hipStream_t)s);
-}
-extern "C" int halo_rad_attn_decode_h128_gqa2w_bf16(const RadArgs* a, RadStream s) {
-    HaloArgs r;
-    int rc = decode_common<B_HEAD_DIM, B_GQA, B_BLOCK_SIZE, B_OPT, 1>(a, &r);
-    if (rc != RAD_OK) return rc;
-    return halo_attn_decode_h128_gqa2w_bf16kv(&r, (hipStream_t)s);
-}
-extern "C" int64_t halo_rad_attn_decode_h128_gqa2w_i8_scratch(const RadArgs* a) {
-    return decode_scratch<B_HEAD_DIM, B_GQA, B_BLOCK_SIZE, B_OPT, 1>(a, 2 * B_HEAD_DIM + 4);
-}
-extern "C" int halo_rad_attn_decode_h128_gqa2w_i8(const RadArgs* a, RadStream s) {
-    HaloArgs r;
-    int rc = decode_common<B_HEAD_DIM, B_GQA, B_BLOCK_SIZE, B_OPT, 1>(a, &r, 2 * B_HEAD_DIM + 4);
-    if (rc != RAD_OK) return rc;
-    return halo_attn_decode_h128_gqa2w_i8kv(&r, (hipStream_t)s);
-}
+DEF_HDEC_SCR(halo_rad_attn_decode_h128_gqa2w_scratch)
+DEF_HDEC(halo_rad_attn_decode_h128_gqa2w_fp8, halo_attn_decode_h128_gqa2w_fp8kv)
+DEF_HDEC(halo_rad_attn_decode_h128_gqa2w_bf16, halo_attn_decode_h128_gqa2w_bf16kv)
+DEF_HDEC_SCR(halo_rad_attn_decode_h128_gqa2w_i8_scratch, 2 * B_HEAD_DIM + 4)
+DEF_HDEC(halo_rad_attn_decode_h128_gqa2w_i8, halo_attn_decode_h128_gqa2w_i8kv, 2 * B_HEAD_DIM + 4)
+#undef DEF_HDEC
+#undef DEF_HDEC_SCR

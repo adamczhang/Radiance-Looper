@@ -21,6 +21,7 @@
  */
 #pragma once
 #include "rad_core.h"
+#include "gen/ticket.h"
 #include "mm/processor.h"
 
 #include <atomic>
@@ -63,37 +64,14 @@ struct Image {
     uint64_t             seed = 0;
 };
 
-/* The channel back to the caller: images as they finish, then the end. The driver thread writes,
- * the caller reads; a mutex suffices for a handful of megabyte images per request. `cancel` is set
- * by the caller and read by the driver at its next pass. */
-class Ticket {
+/* The channel back to the caller: images as they finish, then the end. */
+class Ticket : public TicketChannel<Image> {
 public:
-    /* driver side */
-    void push(Image&& im);
-    void finish(int status, const std::string& why = std::string());
-
-    /* caller side: the next image, or false once the request has ended and every image was taken.
-     * Waits at most `ms` milliseconds; `*timed_out` marks a false that was a timeout, not the end. */
-    bool next(Image* out, int ms, bool* timed_out);
-    bool finished() const;
-    int  status() const;
-    std::string why() const;
-
-    std::atomic<bool> cancel{false};
-
     /* Usage for the response: conditioning tokens, latent rows made, and per-phase times.
      * Written by the driver before finish(). */
     int64_t in_tokens = 0, out_tokens = 0;
     int64_t t_submit_ns = 0, t_cond_ns = 0, t_first_step_ns = 0, t_denoised_ns = 0, t_done_ns = 0;
     int32_t steps = 0;
-
-private:
-    mutable std::mutex      mu_;
-    std::condition_variable cv_;
-    std::deque<Image>       q_;
-    bool                    done_ = false;
-    int                     status_ = RAD_OK;
-    std::string             why_;
 };
 
 struct Request {
@@ -106,6 +84,7 @@ struct Request {
     int32_t  sampler = 0, scheduler = 0;
     int32_t  n = 1;
     uint64_t seed = 0;                  /* image i draws its noise from seed + i */
+    int32_t  priority = 0;              /* higher is admitted first, as a chat request's */
     int32_t  previews = 0;              /* partial images per image, 0..3 */
     /* The reference pictures' encoder view, one per media item of `pos`, in order. */
     std::vector<Pixels> refs;
@@ -127,9 +106,10 @@ struct Request {
 };
 
 /* ================================================================== the sampler's schedule */
-/* The n + 1 sigmas a request steps through, the last 0: the decl's fixed schedule, or `steps`
- * (0: the default) shifted as the decl says. `tokens` is the image's latent token count, read by a
- * dynamic shift. f32, matching the reference. */
+/* The n + 1 sigmas a request steps through, the last 0: the decl's fixed schedule, `steps`
+ * (0: the default) of its logit-normal schedule (ln_std > 0), or `steps` shifted as the decl says.
+ * `tokens` is the image's latent token count, read by a dynamic shift and the logit-normal mean.
+ * f32, matching the reference. */
 std::vector<float> schedule(const RadGeneratorDecl& d, const std::vector<double>& fixed,
                             int32_t steps, int64_t tokens);
 
@@ -183,16 +163,22 @@ void image_rope(int32_t pos, int32_t h, int32_t w, int32_t* planes, int64_t n_to
 
 /* A conditioning in the JOINT_STEP layout (RadGeneratorDecl): the prompt's rows after its drop
  * prefix, padding to a multiple of `pad_multiple` (0: none), then each reference picture's latent
- * tokens. `src` is the prompt row behind a text row -- a padding row's is past the prompt's last,
+ * tokens, positioned as `rope_scheme` says (RAD_GEN_ROPE_*). `src` is the prompt row behind a text row -- a padding row's is past the prompt's last,
  * where the COND pass appends the padding tokens -- or -(1 + i) for reference latent row i. One
  * text segment (causal) and a segment per picture (bidirectional). */
 int build_joint_layout(const Branch& b, int32_t pad_multiple, double hw_scale, bool text_l,
                        const std::vector<std::pair<int32_t, int32_t>>& ref_hw, Layout* out,
                        std::string* why, bool grounded = false, int32_t target_h = 0,
                        int32_t target_w = 0,
-                       const Request::Outfill& outfill = {});
+                       const Request::Outfill& outfill = {},
+                       int32_t rope_scheme = RAD_GEN_ROPE_GRID);
 /* The f32 positions (0, s h, s w, l) of an h x w grid: [4, h * w] component-major. */
 void grid_rope_f(double hw_scale, float l, int32_t h, int32_t w, float* planes, int64_t n_total);
+/* Qwen-VL's positions of an h x w grid whose block starts at `base` (RAD_GEN_ROPE_QWEN):
+ * (base, base + r, base + c, 0), [4, h * w] component-major. */
+void qwen_grid_rope_f(float base, int32_t h, int32_t w, float* planes, int64_t n_total);
+/* The standard normal's quantile, f64 (torch.special.ndtri); the logit-normal schedule's. */
+double ndtri(double p);
 
 /* A prompt's pictures for the vision tower of a conditioning pass (RadBatch::enc_*, mm_rows), the
  * image and the video drivers': every item's patches in prompt order at `patch_dim` bf16 each, their
@@ -201,6 +187,7 @@ void grid_rope_f(double hw_scale, float l, int32_t h, int32_t w, float* planes, 
 struct StagedMedia {
     int64_t n_patch = 0, n_seg = 0, n_rows = 0;
     int32_t max_seg = 0;
+    std::vector<int32_t> seg_h, seg_w;
 };
 StagedMedia stage_media(const mm::PromptMedia& pm, int64_t patch_dim, uint16_t* pixels,
                         int32_t* coords, int32_t* cu, int32_t* rows);

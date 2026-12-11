@@ -35,33 +35,7 @@ using namespace avx;
 
 /* ================================================================== operand readings
  * Mat, Scales, make_scales and widen_cols are avx_gemm.h's (libref/ref_gemm.h's contract);
- * `row_stride` and `grid_block` come from avx_common.h. */
-
-/* Expert e of a RAD_OPD_WTAB operand: `data` is a host array of shape[0] pointers, one per expert,
- * marked by stride[0] == 0. The stacked form, a dense rank-3 [n_expert, N, K], is also accepted
- * (what callers outside the engine, such as a checker, pass). */
-static RadTensor expert_entry(const RadTensor* w, int64_t e) {
-    RadTensor t{};
-    if (!w || !w->data || w->rank < 2 || e < 0 || e >= w->shape[0]) return t;
-    t.dtype = w->dtype;
-    t.rank = w->rank - 1;
-    for (uint32_t d = 0; d + 1 < w->rank; ++d) {
-        t.shape[d] = w->shape[d + 1];
-        t.stride[d] = w->stride[d + 1];
-    }
-    if (w->stride[0] == 0) {
-        void* const* tab = (void* const*)w->data;
-        t.data = tab[e];
-    } else {
-        /* Offset in bits, since a packed dtype's element offset can be mid-byte; a plane must
-         * start on a byte. */
-        const int64_t bits = rad_dtype_bits(w->dtype);
-        const int64_t nbits = bits * w->stride[0] * e;
-        if (bits <= 0 || (nbits & 7)) return t;      /* data stays null: unreadable */
-        t.data = (void*)((const char*)w->data + (nbits >> 3));
-    }
-    return t;
-}
+ * `row_stride`, `grid_block` and `expert_entry` come from avx_common.h (abi/rad_host_common.h). */
 
 static inline void pack_row(const Mat& m, int64_t r, int64_t K, float* dst) {
     widen_cols(m, r, 0, K, dst);
@@ -902,9 +876,13 @@ static int moe_codebook(const CbCall& c) {
     }
 
     /* Each row's token, -1 for a dropped slot or a token past `a`, and its expert (libref's
-     * binary search, as one sweep over the offsets). */
+     * binary search, as one sweep over the offsets). Rows below off[0] belong to an earlier split
+     * call and are left untouched; rows at or past off[ne] are zeroed. */
+    const int64_t row_lo = ldi(c.off, offlin(c.off, 0));
+    const int64_t row_hi = ldi(c.off, offlin(c.off, ne));
     std::memset(used, 0, (size_t)AR);
     for (int64_t i = 0; i < T; ++i) {
+        if (i < row_lo || i >= row_hi) { atok[i] = -1; continue; }
         const int64_t flat = ldi(c.sorted, offlin(c.sorted, i));
         const int64_t tok = flat < 0 ? -1 : (c.sorted_a ? i : flat / c.top_k);
         atok[i] = (tok >= 0 && tok < AR) ? tok : -1;
@@ -913,6 +891,7 @@ static int moe_codebook(const CbCall& c) {
     {
         int64_t e = 0;
         for (int64_t i = 0; i < T; ++i) {
+            if (i < row_lo || i >= row_hi) { aexp[i] = -1; continue; }
             while (e + 1 < ne && ldi(c.off, offlin(c.off, e + 1)) <= i) ++e;
             aexp[i] = e;
         }
@@ -925,11 +904,13 @@ static int moe_codebook(const CbCall& c) {
         cb_pack(c, t, K, ex[0].bits, apk + t * K, scratch_f32_b((size_t)K), path);
     }
 
-    /* Zeros: every column of a dropped row, and each part's columns past a narrower class's. */
+    /* Zeros: every column of a dropped row (at or past off[0]), and each part's columns past a
+     * narrower class's. */
     const int64_t fy = c.N / c.parts;
     AVX_PARALLEL_FOR_IF(T * c.N >= AVX_PAR_MIN)
     for (int64_t i = 0; i < T; ++i) {
-        const int64_t fc = atok[i] < 0 ? 0 : ex[aexp[i]].n / c.parts;
+        if (i < row_lo) continue;
+        const int64_t fc = (atok[i] < 0 || aexp[i] < 0) ? 0 : ex[aexp[i]].n / c.parts;
         for (int64_t pp = 0; fc < fy && pp < c.parts; ++pp)
             for (int64_t n = pp * fy + fc; n < (pp + 1) * fy; ++n)
                 stt(c.Y, i * c.y_rs + n * c.y_cs, 0.0f);
@@ -1111,8 +1092,12 @@ static int moe_gemm_impl(const RadArgs* a, bool quant, int ncls = 2) {
     if (fine_a) SAg.p = nullptr;
 
     /* Each sorted row's activation row (-1: a dropped slot) and owning expert, in one linear
-     * sweep over the offsets (rows are expert-sorted). */
+     * sweep over the offsets (rows are expert-sorted). Rows below off[0] belong to an earlier
+     * split call and are left untouched; rows at or past off[n_expert] are zeroed. */
+    const int64_t row_lo = ldi(off, offlin(off, 0));
+    const int64_t row_hi = ldi(off, offlin(off, n_expert));
     for (int64_t i = 0; i < T; ++i) {
+        if (i < row_lo || i >= row_hi) { atok[i] = -1; continue; }
         const int64_t flat = ldi(sorted, offlin(sorted, i));
         const int64_t tok = flat < 0 ? -1 : (sorted_a ? i : flat / top_k);
         atok[i] = (tok >= 0 && tok < AR) ? tok : -1;
@@ -1120,6 +1105,7 @@ static int moe_gemm_impl(const RadArgs* a, bool quant, int ncls = 2) {
     {
         int64_t e = 0;
         for (int64_t i = 0; i < T; ++i) {
+            if (i < row_lo || i >= row_hi) { aexp[i] = -1; continue; }
             while (e + 1 < n_expert && ldi(off, offlin(off, e + 1)) <= i) ++e;
             aexp[i] = e;
         }
@@ -1139,25 +1125,29 @@ static int moe_gemm_impl(const RadArgs* a, bool quant, int ncls = 2) {
             int64_t i1 = i0 + 1;
             while (i1 < T && aexp[i1] == aexp[i0]) ++i1;
             const int64_t e = aexp[i0];
-            const int q = (int)(e % nc);
-            const int64_t fc = Nq[q] / parts;
-            for (int64_t pp = 0; pp < parts; ++pp) {
-                TileJob jb{};
-                jb.mb = mw[e];
-                jb.SB = SW[e];
-                jb.b0 = pp * fc;
-                jb.a0 = i0; jb.M = i1 - i0; jb.N = fc; jb.K = Kq[q];
-                jb.y0 = i0; jb.yc0 = pp * fy;
-                jobs.push_back(jb);
+            if (e >= 0) {
+                const int q = (int)(e % nc);
+                const int64_t fc = Nq[q] / parts;
+                for (int64_t pp = 0; pp < parts; ++pp) {
+                    TileJob jb{};
+                    jb.mb = mw[e];
+                    jb.SB = SW[e];
+                    jb.b0 = pp * fc;
+                    jb.a0 = i0; jb.M = i1 - i0; jb.N = fc; jb.K = Kq[q];
+                    jb.y0 = i0; jb.yc0 = pp * fy;
+                    jobs.push_back(jb);
+                }
             }
             i0 = i1;
         }
         const Scales* sap = SA.p ? &SA : nullptr;
-        if (gemm_q_bf16_jobs(ma, atok, T, sap, jobs.data(), (int64_t)jobs.size(), Y, N) ||
+        if (jobs.empty() ||
+            gemm_q_bf16_jobs(ma, atok, T, sap, jobs.data(), (int64_t)jobs.size(), Y, N) ||
             gemm_tile_f32_jobs(ma, atok, T, sap, jobs.data(), (int64_t)jobs.size(), Y, N)) {
             AVX_PARALLEL_FOR_IF(T * N >= AVX_PAR_MIN)
             for (int64_t i = 0; i < T; ++i) {
-                const int64_t fc = atok[i] < 0 ? 0 : Nq[(int)(aexp[i] % nc)] / parts;
+                if (i < row_lo) continue;
+                const int64_t fc = (atok[i] < 0 || aexp[i] < 0) ? 0 : Nq[(int)(aexp[i] % nc)] / parts;
                 if (fc >= fy) continue;
                 for (int64_t pp = 0; pp < parts; ++pp)
                     for (int64_t n = pp * fy + fc; n < (pp + 1) * fy; ++n)
@@ -1185,7 +1175,8 @@ static int moe_gemm_impl(const RadArgs* a, bool quant, int ncls = 2) {
         int64_t packed_e = -1;
         const int64_t pp = n / fy, j = n - pp * fy;
         for (int64_t i = 0; i < T; ++i) {
-            if (atok[i] < 0) { stt(Y, i * y_rs + n * y_cs, 0.0f); continue; }
+            if (i < row_lo) continue;
+            if (atok[i] < 0 || aexp[i] < 0) { stt(Y, i * y_rs + n * y_cs, 0.0f); continue; }
             const int64_t e = aexp[i];
             const int q = (int)(e % nc);
             const int64_t fc = Nq[q] / parts, ke = Kq[q];

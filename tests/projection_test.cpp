@@ -25,11 +25,12 @@
 #include "sched/derive.h"
 
 #include "../arch/common/rad_arch.h"
+#include "plugin_loader.h"
 
 #include <cmath>
 #include <cstring>
-#include <dlfcn.h>
 #include <limits>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -71,44 +72,33 @@ int run_derive(const Step& s, int32_t* out, int64_t cap, int64_t* n_out) {
 /* libref's kernel table, dlopen'd from the build's radiance home (ctest sets RADIANCE_HOME), the
  * same way ref_test reaches it. */
 const RadKernelInfo* libref_kernel(const char* op) {
-    static int (*count)(void) = nullptr;
-    static const RadKernelInfo* (*at)(int) = nullptr;
-    if (!count) {
-        std::vector<std::string> paths;
+    static KernelPlugin plug;
+    if (!plug.handle) {
         const std::string home = ::home();
-        paths.push_back(home + "/kernels/libref.so");
-        paths.push_back("build/radiance_home/kernels/libref.so");
-        paths.push_back("./libref.so");
-        for (const std::string& p : paths) {
-            void* h = dlopen(p.c_str(), RTLD_NOW | RTLD_LOCAL);
-            if (!h) continue;
-            count = (int (*)(void)) dlsym(h, "rad_kernel_count");
-            at = (const RadKernelInfo* (*)(int)) dlsym(h, "rad_kernel_at");
-            if (count && at) break;
-            count = nullptr;
-            at = nullptr;
+        for (const std::string& p : { home + "/kernels/libref.so",
+                                      std::string("build/radiance_home/kernels/libref.so"),
+                                      std::string("./libref.so") }) {
+            if (plug.open(p.c_str(), false)) break;
         }
-        if (!count) return nullptr;
+        if (!plug.handle) return nullptr;
     }
-    for (int i = 0; i < count(); ++i) {
-        const RadKernelInfo* k = at(i);
-        if (k && k->op && std::strcmp(k->op, op) == 0) return k;
-    }
-    return nullptr;
+    return plug.find_if([op](const RadKernelInfo* k) {
+        return k->op && std::strcmp(k->op, op) == 0;
+    });
 }
 
 /* A kernel row of a host library, by the library's file name; null when it was not built. */
 const RadKernelInfo* host_kernel(const char* lib, const char* op) {
-    void* h = dlopen((::home() + "/kernels/" + lib).c_str(), RTLD_NOW | RTLD_LOCAL);
-    if (!h) return nullptr;
-    auto count = (int (*)(void)) dlsym(h, "rad_kernel_count");
-    auto at = (const RadKernelInfo* (*)(int)) dlsym(h, "rad_kernel_at");
-    if (!count || !at) return nullptr;
-    for (int i = 0; i < count(); ++i) {
-        const RadKernelInfo* k = at(i);
-        if (k && k->op && std::strcmp(k->op, op) == 0) return k;
+    static std::map<std::string, std::unique_ptr<KernelPlugin>> cache;
+    auto& entry = cache[lib];
+    if (!entry) {
+        auto p = std::make_unique<KernelPlugin>();
+        if (p->open((::home() + "/kernels/" + lib).c_str(), false)) entry = std::move(p);
     }
-    return nullptr;
+    if (!entry) return nullptr;
+    return entry->find_if([op](const RadKernelInfo* k) {
+        return k->op && std::strcmp(k->op, op) == 0;
+    });
 }
 
 /* One hc_project launch as an arch issues it: `v` is one layer's direction in the table, the
@@ -591,6 +581,53 @@ TEST(the_mask_encodes_two_slot_stack_in_two_rows_and_preserves_single_row_fallba
     for (size_t i = 0; i < h.size(); ++i) CHECK_NEAR(h[i], want[i], 1e-5);
     /* Stock rows 0..1 are untouched bit for bit. */
     CHECK_EQ(std::memcmp(h.data(), want.data(), (size_t) (2 * n_embd) * sizeof(float)), 0);
+}
+
+TEST(tree_speculation_cast_phase_follows_draft_parent_ancestors) {
+    /* Verify CAST phase tracking under tree speculation walks e.draft_parent rather than flat
+     * 0..k-1: a </think> token on branch 1 (node 1) must transition node 2 (child of node 1) to
+     * answer phase 4, while sibling node 3 (child of root 0) stays in think phase 2. */
+    Step s(1, 4);
+    rad::Request& r = s.reqs[0];
+    r.sp.use_control_vector = true;
+    r.sp.reasoning.open = 100;
+    r.sp.reasoning.close = 101;
+    r.sp.reasoning.starts_open = true;
+    r.prompt = { 1, 2, 3, 4 };
+    r.output = { 10 };
+
+    const int32_t draft[3] = { 101, 20, 30 };       /* node 1=</think>, node 2=ans, node 3=think */
+    const int32_t parents[3] = { 0, 1, 0 };         /* 0 -> 1 -> 2, and 0 -> 3 */
+    s.plan.e[0].is_prefill = false;
+    s.plan.e[0].dev = false;
+    s.plan.e[0].ctx_len = 4;                        /* prompt_len */
+    s.plan.e[0].n_tokens = 4;
+    s.plan.e[0].n_spec = 3;
+    s.plan.e[0].draft = draft;
+    s.plan.e[0].n_draft = 3;
+    s.plan.e[0].draft_parent = parents;
+    s.plan.spec_is_tree = true;
+
+    rad::CvecCastState st;
+    rad::cvec_set_cast_mode(&st, true, /*think_after=*/24, /*has_router=*/true);
+
+    const int idx = rad::derive_index("projection_on_rows");
+    REQUIRE(idx >= 0);
+    rad::DeriveInput in;
+    in.plan = &s.plan;
+    in.cu_seqlens = s.cu.data();
+    in.n_tok = 4;
+    in.n_seq = 1;
+    in.cvec_cast = &st;
+
+    int32_t mask[4] = {};
+    int64_t n = 0;
+    CHECK_OK(rad::derive_row(idx)->fn(in, mask, 4, &n));
+    CHECK_EQ(n, (int64_t)4);
+    CHECK_EQ(mask[0] & 0xF, 2);   /* root 0: thinking */
+    CHECK_EQ(mask[1] & 0xF, 4);   /* node 1: </think> -> answer phase 4 */
+    CHECK_EQ(mask[2] & 0xF, 4);   /* node 2 (child of node 1): answer phase 4 */
+    CHECK_EQ(mask[3] & 0xF, 2);   /* node 3 (child of root 0): still thinking phase 2! */
 }
 
 RAD_TEST_MAIN()

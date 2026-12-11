@@ -11,6 +11,7 @@
 #include "opshapes.h"
 
 #include <chrono>
+#include <algorithm>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -57,7 +58,6 @@ struct TolPick {
 };
 
 /* The activation dtype an op's parameters name, or null. */
-const char* activation_dtype(const Geometry& g);
 
 /* The tolerance for output `operand` of `op` at `g`. Per-operand overrides come first. */
 TolPick tolerance_for(const std::string& op, const Geometry& g, const char* operand);
@@ -372,7 +372,6 @@ std::string bandwidth_refusal(const std::vector<BwProbe>& probes);
  * every run. Not cryptographic. */
 uint64_t hash64(const void* p, size_t n, uint64_t seed);
 uint64_t hash_combine(uint64_t h, uint64_t v);
-uint64_t hash_str(uint64_t h, const std::string& s);
 
 /* A hash of a whole buffer, its 4 MiB blocks hashed on every core and combined in block order:
  * the same value at any thread count. Fingerprints both the reference cache's input hash and the
@@ -457,6 +456,12 @@ bool satisfy_constraints(const RadKernelInfo* ki, Geometry* g);
  * phase and a recording (which draws every weight) run on it, while it occupies a few megabytes
  * on disk whatever the model's size. RAD_OK, or an error with `err` set. */
 int write_skeleton(const std::string& src, const std::string& dst, std::string* err);
+
+inline double median_of(std::vector<double> v) {
+    if (v.empty()) return -1.0;
+    std::sort(v.begin(), v.end());
+    return v[v.size() / 2];
+}
 
 }  /* namespace kb */
 }  /* namespace rad */

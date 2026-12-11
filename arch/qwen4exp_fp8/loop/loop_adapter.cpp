@@ -152,10 +152,202 @@ void cfg_from_json(const JVal& root, Config* c) {
     if (const JVal* v = lc->find("per_pass_conditioning"); v && v->kind == JVal::Bool)
         c->per_pass = v->b;
     if (const JVal* v = lc->find("mode"); v && v->kind == JVal::Str) c->mode = v->str;
+    if (const JVal* v = lc->find("delta_rms_match"); v && v->kind == JVal::Bool)
+        c->rms_match = v->b;
+    /* The blocks (docs/LOOP.md, Multi-block): the `blocks` list, each block's tensors under "blocks.{k}.", or
+     * the one top-level core with no prefix. */
+    c->blocks.clear();
+    c->multi = false;
+    if (const JVal* bl = lc->find("blocks"); bl && bl->kind == JVal::Arr) {
+        c->multi = true;
+        for (size_t k = 0; k < bl->arr.size(); ++k) {
+            const JVal& e = bl->arr[k];
+            BlockCfg b;
+            b.prefix = "blocks." + std::to_string(k) + ".";
+            b.name = "b" + std::to_string(k);
+            if (e.kind == JVal::Obj) {
+                auto bn = [&](const char* key, double d) {
+                    const JVal* v = e.find(key);
+                    return v && v->kind == JVal::Num ? v->num : d;
+                };
+                b.core_start = (int)bn("core_start", 0);
+                b.core_end   = (int)bn("core_end", 0);
+                b.passes     = (int)bn("passes", 0);
+                if (const JVal* v = e.find("name"); v && v->kind == JVal::Str) b.name = v->str;
+            }
+            c->blocks.push_back(b);
+        }
+        if (!c->blocks.empty()) {
+            c->core_start = c->blocks.front().core_start;
+            c->core_end = c->blocks.back().core_end;
+        }
+    } else {
+        BlockCfg b;
+        b.core_start = c->core_start;
+        b.core_end = c->core_end;
+        c->blocks.push_back(b);
+    }
+    c->coda_start = (int)num("coda_start", c->blocks.empty() ? c->core_end : c->blocks.back().core_end);
 }
 
 std::mutex g_mu;
 std::map<std::string, std::weak_ptr<const Adapter>> g_open;
+
+/* The Looper guards (docs/LOOP.md lists G1-G10; here G1-G4, G8, G9's file part): each refuses a
+ * sidecar the Looper would otherwise serve silently wrong. "" = accept. */
+std::string sidecar_guards(const JVal& root, const JVal& lc, Config* c) {
+    auto str_key = [&](const char* k, std::string* out) -> int {   /* 0 absent, 1 string, -1 other */
+        const JVal* v = lc.find(k);
+        if (!v) v = root.find(k);
+        if (!v || v->kind == JVal::Null) return 0;
+        if (v->kind != JVal::Str) return -1;
+        *out = v->str;
+        return 1;
+    };
+    /* G3: the math is stated. Absent `delta_rms_match` used to mean alesha; a v4 adapter that lost
+     * the key would be served with alesha gates. RADIANCE_LOOP_V4 states it instead. */
+    const char* v4env = std::getenv("RADIANCE_LOOP_V4");
+    const bool v4set = v4env && *v4env;
+    {
+        const JVal* v = lc.find("delta_rms_match");
+        const JVal* version = root.find("version");
+        const JVal* stage = root.find("stage");
+        /* Alesha's published Flash Next checkpoint predates this field. Its declared
+         * training stage identifies the original, non-RMS-matched loop math. */
+        const bool published_flash = !v && version && version->kind == JVal::Num &&
+            version->num == 3 && stage && stage->str == "flash_stage2_rlvr" &&
+            !c->multi && c->blocks.size() == 1 &&
+            c->blocks.front().core_start == 16 && c->blocks.front().core_end == 32;
+        if ((!v || v->kind != JVal::Bool) && !published_flash && !v4set)
+            return "the sidecar has no boolean `delta_rms_match` (true: RMS matched, false: alesha); "
+                   "set it, or RADIANCE_LOOP_V4=1/0 to state the math (G3)";
+    }
+    const bool v4 = v4set ? std::atoi(v4env) != 0 : c->rms_match;
+    /* G1: every mixer reads the previous pass's core exit; upstream's default `layer_tap` (the
+     * stream in front of layer i) loads cleanly and computes something else. */
+    std::string s;
+    int k = str_key("mixer_source", &s);
+    if (k < 0) return "`mixer_source` is not a string (G1)";
+    if (k > 0 && s != "core_exit")
+        return "mixer_source `" + s + "`: the Looper implements only `core_exit` (every mixer reads "
+               "the previous pass's core exit) (G1)";
+    /* G2: the entry's s_hat must be the math's: v4 rms_match(gn(m), a), alesha gn(m) * rms(a). */
+    k = str_key("s_hat_mode", &s);
+    if (k < 0) return "`s_hat_mode` is not a string (G2)";
+    if (k > 0) {
+        const char* want = v4 ? "rms_match" : "mul_ref_rms";
+        if (s != want)
+            return "s_hat_mode `" + s + "` does not fit the " + (v4 ? "v4" : "alesha") +
+                   " math, which computes `" + want + "` (G2)";
+    }
+    /* G4: the slot cap. Upstream writes top-level `T_max` and `loop_config.max_trained_passes`,
+     * never `t_max`; read them when `t_max` is absent, refuse when the stated values disagree. */
+    {
+        struct Src { const char* name; const JVal* v; };
+        const Src src[] = { { "t_max", lc.find("t_max") },
+                            { "T_max", root.find("T_max") ? root.find("T_max") : lc.find("T_max") },
+                            { "max_trained_passes", lc.find("max_trained_passes") } };
+        int have = -2;            /* -2: none stated; -1: null (no cap); else the value */
+        const char* first = nullptr;
+        for (const Src& x : src) {
+            if (!x.v) continue;
+            int val;
+            if (x.v->kind == JVal::Null) val = -1;
+            else if (x.v->kind == JVal::Num) val = (int)x.v->num;
+            else return std::string("`") + x.name + "` is not a number or null (G4)";
+            if (have != -2 && val != have)
+                return std::string("`") + first + "` and `" + x.name + "` disagree (" +
+                       (have < 0 ? std::string("null") : std::to_string(have)) + " vs " +
+                       (val < 0 ? std::string("null") : std::to_string(val)) + ") (G4)";
+            if (have == -2) { have = val; first = x.name; }
+        }
+        if (!lc.find("t_max") && have >= 0) c->t_max = have;
+    }
+    /* G8: one LoRA rank. The per-module checks refuse another rank too, but at the first layer and
+     * as "rank"/"shape"; the sidecar names the cause (upstream's --gate-lora-rank defaults to 8). */
+    for (const char* rk : { "coda_lora_rank", "router_lora_rank", "coda_router_lora_rank" }) {
+        const JVal* v = lc.find(rk);
+        if (v && v->kind == JVal::Num && v->num > 0 && (int)v->num != c->lora_rank)
+            return std::string("`") + rk + "` " + std::to_string((int)v->num) + " differs from `lora_rank` " +
+                   std::to_string(c->lora_rank) + "; the Looper serves one rank (G8)";
+    }
+    if (const JVal* v = lc.find("router_lora_rank"); v && v->kind == JVal::Num && v->num > 0)
+        c->router_required = true;
+    return "";
+}
+
+bool ends_with(const std::string& s, const std::string& suf) {
+    return s.size() >= suf.size() && s.compare(s.size() - suf.size(), suf.size(), suf) == 0;
+}
+
+/* G6, G7, G9 over the tensor names and shapes. "" = accept. */
+std::string tensor_guards_impl(const Adapter& ad, const std::vector<std::string>& names) {
+    auto shp = [&](const std::string& n) { return ad.get_unmarked(n).shape; };
+    auto str = [](const std::vector<int64_t>& v) {
+        std::string o = "[";
+        for (size_t i = 0; i < v.size(); ++i) o += (i ? ", " : "") + std::to_string(v[i]);
+        return o + "]";
+    };
+    /* G6 (LoRA gates): `<mod>.pass_delta` / `.rem_delta` come as a pair, each [S, r] with the
+     * module's rank; ignoring a misshapen one meant gate 1 (not the trained adapter). */
+    for (const std::string& n : names) {
+        for (const char* suf : { ".pass_delta", ".rem_delta" }) {
+            if (!ends_with(n, suf)) continue;
+            const std::string base = n.substr(0, n.size() - std::strlen(suf));
+            const std::string other = base + (std::strcmp(suf, ".pass_delta") == 0 ? ".rem_delta" : ".pass_delta");
+            if (!ad.has(other)) return n + " has no " + other + " (G6)";
+            if (!ad.has(base + ".lora_a")) return n + ": no " + base + ".lora_a beside it (G6)";
+            const auto s = shp(n), o = shp(other), a = shp(base + ".lora_a");
+            if (s.size() != 2 || o.size() != 2 || s[0] != o[0] || s[0] < 1 || a.size() != 2 ||
+                s[1] != a[0] || o[1] != a[0])
+                return n + " is " + str(s) + " and " + other + " " + str(o) + "; both must be [S, " +
+                       (a.size() == 2 ? std::to_string(a[0]) : std::string("r")) + "] (G6)";
+        }
+    }
+    /* G6 (slot vectors): `<base>` [D] with `<pass>` / `<rem>` [S, D] as a pair. */
+    static const char* const kSlots[][3] = {
+        { "g_state_base", "g_state_pass", "g_state_rem" }, { "g_mix_base", "g_mix_pass", "g_mix_rem" },
+        { "gamma", "gamma_pass", "gamma_rem" }, { "delta_kappa", "dkappa_pass", "dkappa_rem" } };
+    for (const std::string& n : names) {
+        for (const auto& t : kSlots) {
+            for (int w : { 1, 2 }) {
+                const std::string suf = std::string(".") + t[w];
+                if (!ends_with(n, suf)) continue;
+                const std::string pf = n.substr(0, n.size() - suf.size() + 1);
+                const std::string other = pf + t[3 - w], base = pf + t[0];
+                if (!ad.has(other)) return n + " has no " + other + " (G6)";
+                if (!ad.has(base)) return n + ": no " + base + " beside it (G6)";
+                const auto s = shp(n), o = shp(other), b = shp(base);
+                if (b.size() != 1 || s.size() != 2 || o.size() != 2 || s[0] != o[0] || s[0] < 1 ||
+                    s[1] != b[0] || o[1] != b[0])
+                    return n + " is " + str(s) + " and " + other + " " + str(o) + " beside " + base + " " +
+                           str(b) + "; the slot terms must be [S, D] (G6)";
+            }
+        }
+    }
+    /* G7: the shared expert's gate and up LoRAs feed one fused gate_up site: both or neither. */
+    for (const std::string& n : names) {
+        for (const char* pr : { "mlp.shared_expert.gate_proj.lora_a", "mlp.shared_expert.up_proj.lora_a" }) {
+            if (!ends_with(n, pr)) continue;
+            const bool gate = std::strstr(pr, "gate_proj") != nullptr;
+            const std::string pf = n.substr(0, n.size() - std::strlen(pr));
+            const std::string other = pf + (gate ? "mlp.shared_expert.up_proj.lora_a"
+                                                 : "mlp.shared_expert.gate_proj.lora_a");
+            if (!ad.has(other)) return n + " has no " + other + "; the shared gate/up LoRAs come as a pair (G7)";
+        }
+    }
+    /* G9 (file part): a trained router LoRA that the file does not carry (e.g. saved as
+     * `mlp.gate.lora_proj.*`, which the Looper never looks up). */
+    if (ad.cfg().router_required) {
+        bool any = false;
+        for (const std::string& n : names) any = any || ends_with(n, "mlp.gate.lora_a");
+        if (!any)
+            return "the sidecar's router_lora_rank says a router LoRA was trained, but no `mlp.gate.lora_a` "
+                   "is in the file (G9)";
+    }
+    return "";
+}
+std::string tensor_guards(const Adapter& ad) { return tensor_guards_impl(ad, ad.names()); }
 
 inline uint16_t bf(float f) { return rad_f32_to_bf16(f); }
 
@@ -165,13 +357,15 @@ Adapter::~Adapter() {
     if (map_) munmap(map_, map_len_);
 }
 
-std::shared_ptr<const Adapter> Adapter::open(const std::string& st_path, std::string* err) {
+std::shared_ptr<const Adapter> Adapter::open(const std::string& st_path, std::string* err,
+                                             bool cascade) {
     auto fail = [&](const std::string& m) {
         if (err) *err = m;
         return std::shared_ptr<const Adapter>();
     };
     std::lock_guard<std::mutex> lk(g_mu);
-    if (auto it = g_open.find(st_path); it != g_open.end())
+    const std::string cache_key = cascade ? "cascade:" + st_path : st_path;
+    if (auto it = g_open.find(cache_key); it != g_open.end())
         if (auto sp = it->second.lock()) return sp;
 
     const int fd = ::open(st_path.c_str(), O_RDONLY | O_CLOEXEC);
@@ -203,14 +397,40 @@ std::shared_ptr<const Adapter> Adapter::open(const std::string& st_path, std::st
         const JVal* sh = kv.second.find("shape");
         const JVal* of = kv.second.find("data_offsets");
         if (!dt || !sh || !of || of->arr.size() != 2) return fail(st_path + ": bad entry " + kv.first);
-        if (dt->str != "F32") continue;       /* the adapter is F32 throughout; anything else is not ours */
+        /* G5: the adapter is F32 throughout. A bf16 re-save used to be skipped tensor by tensor,
+         * which reads slot terms as absent and in_proj_a/b / the router as zero: silently wrong. */
+        const bool bf16 = cascade && dt->str == "BF16";
+        if (dt->str != "F32" && !bf16)
+            return fail(st_path + ": tensor " + kv.first + " is " + dt->str +
+                        "; the adapter must be F32 throughout (a re-save in another dtype?) (G5)");
         Ent e;
-        int64_t n = 1;
-        for (const JVal& d : sh->arr) { e.shape.push_back((int64_t)d.num); n *= (int64_t)d.num; }
+        uint64_t n = 1;
+        const uint64_t bytes = bf16 ? 2 : 4;
+        for (const JVal& d : sh->arr) {
+            if (d.kind != JVal::Num || !std::isfinite(d.num) || d.num < 1 ||
+                d.num > (double)(data_len / bytes) || std::trunc(d.num) != d.num ||
+                n > data_len / bytes / (uint64_t)d.num)
+                return fail(st_path + ": invalid shape for " + kv.first);
+            e.shape.push_back((int64_t)d.num);
+            n *= (uint64_t)d.num;
+        }
+        for (const auto& offset : of->arr)
+            if (offset.kind != JVal::Num || !std::isfinite(offset.num) || offset.num < 0 ||
+                offset.num > (double)data_len || std::trunc(offset.num) != offset.num)
+                return fail(st_path + ": invalid offset for " + kv.first);
         e.lo = (uint64_t)of->arr[0].num;
         e.hi = (uint64_t)of->arr[1].num;
-        if (e.hi < e.lo || e.hi > data_len || (e.hi - e.lo) != (uint64_t)n * 4 || (e.lo & 3))
+        if (e.hi < e.lo || (e.hi - e.lo) != n * bytes || (e.lo % bytes))
             return fail(st_path + ": tensor " + kv.first + " has offsets that do not match its shape");
+        if (bf16) {
+            e.expanded.resize(n);
+            for (uint64_t i = 0; i < n; ++i) {
+                uint16_t word;
+                std::memcpy(&word, ad->data0_ + e.lo + 2 * i, sizeof(word));
+                const uint32_t bits = (uint32_t)word << 16;
+                std::memcpy(&e.expanded[i], &bits, sizeof(bits));
+            }
+        }
         ad->idx_.emplace(kv.first, std::move(e));
     }
     if (ad->idx_.empty()) return fail(st_path + ": no F32 tensors");
@@ -221,29 +441,108 @@ std::shared_ptr<const Adapter> Adapter::open(const std::string& st_path, std::st
     if (dot != std::string::npos) js.erase(dot);
     js += ".json";
     std::string text;
-    if (read_file(js, &text)) {
+    if (!read_file(js, &text))
+        return fail(js + ": no sidecar (the loop's geometry comes from it; no silent defaults)");
+    {
         JParser cp{ text.data(), text.data() + text.size() };
         const JVal croot = cp.val();
         if (!cp.ok || croot.kind != JVal::Obj) return fail(js + ": not JSON");
+        if (cascade) {
+            const auto* version = croot.find("version");
+            if (!version || version->str != "hc-cascade-v4.0")
+                return fail(js + ": expected hc-cascade-v4.0");
+            const std::pair<const char*, double> expected[] = {
+                {"num_hidden_layers",40}, {"hidden_size",2048}, {"hc_count",4}, {"num_experts",256},
+                {"top_k",8}, {"router_refine_start",12}, {"router_refine_end",40}, {"hop2_start",12},
+                {"hop2_end",28}, {"router_refine_rank",16}, {"router_max_logit_delta",2},
+                {"hop2_query_rank",64}, {"hop2_router_rank",16}, {"hop2_out_rank",32}, {"rms_eps",1e-6},
+            };
+            for (const auto& item : expected) {
+                const auto* v = croot.find(item.first);
+                if (!v || v->kind != JVal::Num || v->num != item.second)
+                    return fail(js + ": unsupported " + item.first);
+            }
+            const auto* lanes = croot.find("hop2_target_lanes");
+            if (!lanes || lanes->arr.size() != 2 || lanes->arr[0].num != 2 || lanes->arr[1].num != 3)
+                return fail(js + ": expected injection lanes 2 and 3");
+            g_open[cache_key] = ad;
+            return ad;
+        }
+        const JVal* lc = croot.find("loop_config");
+        if (!lc || lc->kind != JVal::Obj) lc = &croot;
+        /* With a `blocks` list each block states its core and passes; without one, the top level
+         * states the one core. */
+        const JVal* bl = lc->find("blocks");
+        const bool multi = bl && bl->kind == JVal::Arr;
+        for (const char* k : { "core_start", "core_end", "coda_lora_layers", "lora_rank", "lora_alpha" }) {
+            if (multi && (!std::strcmp(k, "core_start") || !std::strcmp(k, "core_end"))) continue;
+            const JVal* v = lc->find(k);
+            if (!v || v->kind != JVal::Num) return fail(js + ": the sidecar has no number `" + k + "`");
+        }
+        if (multi) {
+            if (bl->arr.empty()) return fail(js + ": the sidecar's `blocks` list is empty");
+            for (size_t i = 0; i < bl->arr.size(); ++i) {
+                const JVal& e = bl->arr[i];
+                if (e.kind != JVal::Obj) return fail(js + ": blocks[" + std::to_string(i) + "] is not an object");
+                for (const char* k : { "core_start", "core_end", "passes" }) {
+                    const JVal* v = e.find(k);
+                    if (!v || v->kind != JVal::Num)
+                        return fail(js + ": blocks[" + std::to_string(i) + "] has no number `" + k + "`");
+                }
+            }
+        }
         cfg_from_json(croot, &ad->cfg_);
+        if (std::string e = sidecar_guards(croot, *lc, &ad->cfg_); !e.empty()) return fail(js + ": " + e);
     }
+    /* G6, G7, G9: the tensors against each other and the sidecar. */
+    if (std::string e = tensor_guards(*ad); !e.empty()) return fail(st_path + ": " + e);
+
     /* The slot cap's override (Config::t_max): 3 is Strata's rule. */
     if (const char* e = std::getenv("RADIANCE_LOOP_TMAX"); e && *e) ad->cfg_.t_max = std::atoi(e);
-    g_open[st_path] = ad;
+    g_open[cache_key] = ad;
     return ad;
 }
 
 TensorView Adapter::get(const std::string& name) const {
+    TensorView v = get_unmarked(name);
+    if (v.ok()) {
+        std::lock_guard<std::mutex> lk(rmu_);
+        read_.insert(name);
+    }
+    return v;
+}
+
+TensorView Adapter::get_unmarked(const std::string& name) const {
     TensorView v;
     auto it = idx_.find(name);
     if (it == idx_.end()) return v;
-    v.data = (const float*)(data0_ + it->second.lo);
+    v.data = it->second.expanded.empty()
+        ? reinterpret_cast<const float*>(data0_ + it->second.lo) : it->second.expanded.data();
     v.shape = it->second.shape;
     return v;
 }
 
-int64_t Adapter::wide() const {
-    const TensorView v = get("workspace_entry.g_mix_base");
+std::vector<std::string> Adapter::names() const {
+    std::vector<std::string> out;
+    for (const auto& kv : idx_) out.push_back(kv.first);
+    return out;
+}
+
+std::vector<std::string> Adapter::unread() const {
+    std::lock_guard<std::mutex> lk(rmu_);
+    std::vector<std::string> out;
+    for (const auto& kv : idx_)
+        if (!read_.count(kv.first)) out.push_back(kv.first);
+    return out;
+}
+
+bool Adapter::has_prefix(const std::string& pf) const {
+    auto it = idx_.lower_bound(pf);
+    return it != idx_.end() && it->first.compare(0, pf.size(), pf) == 0;
+}
+
+int64_t Adapter::wide(const std::string& pf) const {
+    const TensorView v = get(pf + "workspace_entry.g_mix_base");
     return v.ok() ? v.dim(0) : 0;
 }
 
@@ -317,11 +616,12 @@ std::vector<uint16_t> stack_b(const std::vector<BPiece>& pieces, int64_t R) {
     return out;
 }
 
-EntryHost entry_static(const Adapter& ad) {
+EntryHost entry_static(const Adapter& ad, const std::string& pf) {
     EntryHost e;
-    const TensorView a = ad.get("workspace_entry.entry_a"), b = ad.get("workspace_entry.entry_b");
-    const TensorView ws = ad.get("workspace_entry.norm_s.weight");
-    const TensorView wa = ad.get("workspace_entry.norm_a.weight");
+    const std::string we = pf + "workspace_entry.";
+    const TensorView a = ad.get(we + "entry_a"), b = ad.get(we + "entry_b");
+    const TensorView ws = ad.get(we + "norm_s.weight");
+    const TensorView wa = ad.get(we + "norm_a.weight");
     if (!a.ok() || !b.ok() || !ws.ok() || !wa.ok()) return e;
     const int64_t R = a.dim(0), D = b.dim(0);
     if (a.dim(1) != 2 * D || b.dim(1) != R || ws.dim(0) != D || wa.dim(0) != D) return e;
@@ -339,8 +639,8 @@ EntryHost entry_static(const Adapter& ad) {
     return e;
 }
 
-static bool slot_vec(const Adapter& ad, const char* base, const char* pass, const char* rem,
-                     int T, int p, std::vector<float>* out) {
+static bool slot_vec(const Adapter& ad, const std::string& base, const std::string& pass,
+                     const std::string& rem, int T, int p, std::vector<float>* out) {
     const TensorView b = ad.get(base);
     if (!b.ok()) return false;
     const int64_t D = b.dim(0);
@@ -355,21 +655,26 @@ static bool slot_vec(const Adapter& ad, const char* base, const char* pass, cons
     return true;
 }
 
-bool entry_pass(const Adapter& ad, int T, int p, std::vector<float>* gs, std::vector<float>* gm) {
-    if (!slot_vec(ad, "workspace_entry.g_state_base", "workspace_entry.g_state_pass",
-                  "workspace_entry.g_state_rem", T, p, gs))
+bool entry_pass(const Adapter& ad, int T, int p, std::vector<float>* gs, std::vector<float>* gm,
+                int v4, const std::string& pf) {
+    const bool rm = v4 < 0 ? ad.cfg().rms_match : v4 != 0;
+    const std::string we = pf + "workspace_entry.";
+    if (!slot_vec(ad, we + "g_state_base", we + "g_state_pass", we + "g_state_rem", T, p, gs))
         return false;
     for (float& v : *gs) v = std::tanh(v);
-    return slot_vec(ad, "workspace_entry.g_mix_base", "workspace_entry.g_mix_pass",
-                    "workspace_entry.g_mix_rem", T, p, gm);
+    if (!slot_vec(ad, we + "g_mix_base", we + "g_mix_pass", we + "g_mix_rem", T, p, gm))
+        return false;
+    if (rm)
+        for (float& v : *gm) v = std::tanh(v);
+    return true;
 }
 
-MixerHost mixer_static(const Adapter& ad) {
+MixerHost mixer_static(const Adapter& ad, const std::string& bpf, int n) {
     MixerHost m;
-    const int n = ad.cfg().core_end - ad.cfg().core_start;
+    if (n < 0) n = ad.cfg().core_end - ad.cfg().core_start;
     if (n <= 0) return m;
     for (int i = 0; i < n; ++i) {
-        const std::string pf = "core_steps." + std::to_string(i) + ".mixer.";
+        const std::string pf = bpf + "core_steps." + std::to_string(i) + ".mixer.";
         const TensorView a = ad.get(pf + "mix_a"), b = ad.get(pf + "mix_b"), w = ad.get(pf + "norm.weight");
         if (!a.ok() || !b.ok() || !w.ok()) return MixerHost{};
         const int64_t R = a.dim(0), D = a.dim(1);
@@ -390,20 +695,25 @@ MixerHost mixer_static(const Adapter& ad) {
     return m;
 }
 
-bool mixer_pass(const Adapter& ad, int i, int T, int p, std::vector<float>* g, std::vector<float>* k1) {
-    const std::string pf = "core_steps." + std::to_string(i) + ".mixer.";
-    if (!slot_vec(ad, (pf + "gamma").c_str(), (pf + "gamma_pass").c_str(),
-                  (pf + "gamma_rem").c_str(), T, p, g))
+bool mixer_pass(const Adapter& ad, int i, int T, int p, std::vector<float>* g, std::vector<float>* k1,
+                int v4, const std::string& bpf) {
+    const bool rm = v4 < 0 ? ad.cfg().rms_match : v4 != 0;
+    const std::string pf = bpf + "core_steps." + std::to_string(i) + ".mixer.";
+    if (!slot_vec(ad, pf + "gamma", pf + "gamma_pass", pf + "gamma_rem", T, p, g))
         return false;
-    if (!slot_vec(ad, (pf + "delta_kappa").c_str(), (pf + "dkappa_pass").c_str(),
-                  (pf + "dkappa_rem").c_str(), T, p, k1))
+    if (!slot_vec(ad, pf + "delta_kappa", pf + "dkappa_pass", pf + "dkappa_rem", T, p, k1))
         return false;
-    for (float& v : *k1) v = 1.0f + v;
+    if (rm) {
+        for (float& v : *g) v = std::tanh(v);
+        for (float& v : *k1) v = 1.0f + std::tanh(v);
+    } else {
+        for (float& v : *k1) v = 1.0f + v;
+    }
     return true;
 }
 
-std::string core_key(int i, const char* module) {
-    return "core_steps." + std::to_string(i) + ".layer." + module;
+std::string core_key(int i, const char* module, const std::string& pf) {
+    return pf + "core_steps." + std::to_string(i) + ".layer." + module;
 }
 std::string coda_key(int j, const char* module) {
     return "coda." + std::to_string(j) + "." + module;

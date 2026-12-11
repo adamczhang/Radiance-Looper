@@ -26,6 +26,7 @@
 #pragma once
 #include "mm/media.h"
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -124,7 +125,7 @@ enum class Kind { Image, Video, Audio };
  *           span is one placeholder id repeated, each position typed (image row, newline, start,
  *           end), with ordinary 1-D rotary positions. Images only. */
 enum class Family { QwenVL, Gemma4, Lfm2, UnlimitedOcr, Glm5Next, Pixtral, Radio, MuseGlimmer,
-                    Inkling2, DeepSeek41 };
+                    Inkling2, DeepSeek41, HyV4Flash };
 
 struct VisionConfig {
     Family  family = Family::QwenVL;
@@ -146,6 +147,10 @@ struct VisionConfig {
     int32_t max_frame_rows = 768;
     float   mean[3] = { 0.5f, 0.5f, 0.5f };
     float   stdv[3] = { 0.5f, 0.5f, 0.5f };
+    /* HyV4Flash: a video's own normalisation (IMAGENET_STANDARD 0.5 defaults) and per-frame cap. */
+    float   vmean[3] = { 0.5f, 0.5f, 0.5f };
+    float   vstdv[3] = { 0.5f, 0.5f, 0.5f };
+    int64_t video_frame_max_pixels = 0;
     int32_t tok_image = -1, tok_video = -1, tok_start = -1, tok_end = -1;
     /* MuseGlimmer: the video run's own markers, <vid_start>, <vid_end> and the groups'
      * <|vid_frame_separator|> (a picture shares tok_start and tok_end). A container that numbers
@@ -349,7 +354,7 @@ struct Item {
         const int64_t m = rows_h > 0 ? grid_h / rows_h : 1;
         return patch_at(s) / (m * m);
     }
-    int64_t n_rows() const { return row_at(n_seg); }
+    int64_t n_rows() const { return types.empty() ? row_at(n_seg) : (int64_t)types.size(); }
 
     /* The tokens that replace the media marker, and where in them each segment's placeholder run
      * starts. Placeholders are the checkpoint's own pad ids, because an n-gram embedding hashes
@@ -381,6 +386,11 @@ struct Item {
     bool encoded = false;
     /* Handed to the engine's encoder queue and not yet encoded. Scheduler thread only. */
     bool queued = false;
+    /* Set when the owning request closes/cancels so in-flight or queued encoder passes drop it
+     * instead of burning GPU passes and head-of-line blocking live requests. */
+    std::atomic<bool> cancelled{false};
+    /* Segments already encoded across prior passes of Engine::run_encodes. Engine thread only. */
+    int32_t seg_done = 0;
 
     /* The (row, col, rows, cols) of each patch in its segment, for the encoder: component-major,
      * four planes of `count` entries, patches [first, first + count). */
@@ -521,6 +531,8 @@ private:
     std::vector<int32_t> tok_tiles_;
     int video_gemma4(const Video& v, std::shared_ptr<Item>* out, std::string* why) const;
     int video_muse(const Video& v, std::shared_ptr<Item>* out, std::string* why) const;
+    int image_hy(const Frame& f, std::shared_ptr<Item>* out, std::string* why) const;
+    int video_hy(const Video& v, std::shared_ptr<Item>* out, std::string* why) const;
 
     VisionConfig cfg_{};
     AudioConfig  acfg_{};
@@ -573,6 +585,8 @@ int inkling2_size(int64_t h, int64_t w, int32_t factor, int64_t max_tokens, int6
  * 24 fps. */
 std::vector<int64_t> sample_frames_muse(const VideoInfo& info, double fps, int32_t temporal,
                                         int32_t num_frames);
+int hy_video_size(int64_t h, int64_t w, int64_t frames, int32_t factor, int64_t max_px,
+                  int64_t max_frame_px, int64_t* oh, int64_t* ow, std::string* why);
 
 /* Radio's tile for a picture of w x h pixels (NVIDIA's _compute_target_patches, Python's
  * round-half-even included) and for a video frame (_compute_target_patches_video), in patches. */
@@ -585,7 +599,6 @@ void radio_video_size(int64_t w, int64_t h, const VisionConfig& c, int32_t* wp, 
 void resize_bicubic_aa_f32(const Frame& in, int32_t w, int32_t h, std::vector<float>* out);
 /* The Muse Glimmer reference's resize filter, torchvision's antialiased Lanczos on the uint8
  * pixels (see processor.cpp). */
-void resize_lanczos_torch(const Frame& in, int32_t w, int32_t h, Frame* out);
 /* PIL's antialiased bicubic resample of packed RGB, bit for bit: fixed-point coefficients, a
  * horizontal pass into an 8-bit intermediate and then a vertical one. */
 void resize_bicubic(const Frame& in, int32_t w, int32_t h, Frame* out);
@@ -634,7 +647,6 @@ int uocr_mode(const VisionConfig& c, const ImageMode& mode, bool* crop, int32_t*
 void mm_force_scalar(bool on);
 /* PIL's ImageOps.pad: `in` fitted inside w x h keeping its aspect (its bicubic), centred on `fill`
  * in the channels' order (127 127 127 for the reference's 0.5 mean). */
-void pad_bicubic(const Frame& in, int32_t w, int32_t h, uint8_t fill, Frame* out);
 
 }  /* namespace mm */
 }  /* namespace rad */

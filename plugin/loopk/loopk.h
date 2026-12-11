@@ -26,6 +26,15 @@
  *                     g) and the cross-pass mixer (both; one rounding where loop_scale_cols +
  *                     lora_expand round twice).
  *                     Both take their sums in a fixed order (loopk.hip), the same on the host row.
+ *                     A zero k1[n] drops y's old value (an overwrite: y may hold anything).
+ *   loop_rms_mix      v4's RMS-matched update, per row and stream s:
+ *                       sc = rms(ref[s]) / rms(d[s]),  rms(v) = sqrt(mean(v^2) + eps)
+ *                       y  = bf16(y * k1 + g * (d * sc))
+ *                     d f32 (the delta, from loop_expand), ref and y bf16 (y may be ref), g and k1
+ *                     [hc*n] f32 (k1 1 where absent). The mixer: ref = y = the stream; the entry:
+ *                     ref = the anchor.
+ *   loop_entry_pre with `rms_match` 1 (v4): s_hat = ((m / rms_m) * w_s) * (rms_a / rms_s), rms_s
+ *                     the RMS of (m / rms_m) * w_s, in place of ((m / rms_m) * w_s) * rms_a.
  *
  * Device rows for gfx12 and a host reference row each (rad_kernel_reference). Schemas, rows and
  * argument readers: loopk.cpp. Launches: loopk.hip (device), ref_loopk.cpp (host).
@@ -36,7 +45,7 @@
 
 #include <cstdint>
 
-enum { LOOPK_N_OPS = 4 };
+enum { LOOPK_N_OPS = 5, LOOPK_N_CASCADE = 3 };
 enum { LOOPK_SITE_OUTS = 3, LOOPK_SITE_MAX_R = 128, LOOPK_SITE_THREADS = 1024 };
 
 /* Strides in elements. */
@@ -49,6 +58,18 @@ struct LoopkEntryCall {
     uint16_t*       h;        /* [M, hc*n] bf16, may alias m */
     int64_t M, n, hc;
     int64_t a_ld, m_ld, cat_ld, h_ld;
+    float   eps;
+    int     rms_match;        /* v4: s_hat RMS-matched to the anchor */
+};
+
+struct LoopkRmsMixCall {
+    const float*    d;        /* [M, hc*n] f32 */
+    const uint16_t* ref;      /* [M, hc*n] bf16 */
+    const float*    g;        /* [hc*n] f32 */
+    const float*    k1;       /* [hc*n] f32 or null */
+    uint16_t*       y;        /* [M, hc*n] bf16, may alias ref */
+    int64_t M, n, hc;
+    int64_t d_ld, ref_ld, y_ld;
     float   eps;
 };
 
@@ -92,12 +113,19 @@ int loopk_entry_args(const RadArgs* a, LoopkEntryCall* out);
 int loopk_scale_args(const RadArgs* a, LoopkScaleCall* out);
 int loopk_site_args(const RadArgs* a, LoopkSiteCall* out);
 int loopk_expand_args(const RadArgs* a, LoopkSiteCall* out);
+int loopk_rms_mix_args(const RadArgs* a, LoopkRmsMixCall* out);
 
 int loopk_ref_entry_pre(const RadArgs* a, RadStream s);
 int loopk_ref_scale_cols(const RadArgs* a, RadStream s);
 int loopk_ref_lora_site(const RadArgs* a, RadStream s);
 int loopk_ref_expand(const RadArgs* a, RadStream s);
+int loopk_ref_rms_mix(const RadArgs* a, RadStream s);
+extern "C" int loopk_dev_rms_mix(const RadArgs* a, RadStream s);
 extern "C" int loopk_dev_lora_site(const RadArgs* a, RadStream s);
 extern "C" int loopk_dev_expand(const RadArgs* a, RadStream s);
 extern "C" int loopk_dev_entry_pre(const RadArgs* a, RadStream s);
 extern "C" int loopk_dev_scale_cols(const RadArgs* a, RadStream s);
+
+int loopk_dev_cascade_norm(const RadArgs* a, RadStream stream);
+int loopk_dev_cascade_shrink(const RadArgs* a, RadStream stream);
+int loopk_dev_cascade_expand(const RadArgs* a, RadStream stream);

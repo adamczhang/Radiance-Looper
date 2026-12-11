@@ -1,10 +1,3 @@
-/* Ported from libhalo/halo_args.h, verbatim but for the halo_ -> r3dh_ rename, so libr3d builds and loads
- * on its own. libhalo's gated-delta-net kernels are libr4d's ported to the gfx11 wave matrix and
- * checked against libref on gfx1151 (rad-kbench); they compile for gfx11-generic unchanged. */
-/* Derived from libr4d/r4d_args.h by the libhalo rename transform (2026-10-26);
- * see libhalo/README.md. Op schemas, row names and stored weight layouts are
- * shared with libr4d by design. Everything else in this file is libhalo's own
- * and diverges as it is measured on gfx1151. */
 /* r3dh_args.h -- how a libhalo entry point reads its arguments.
  *
  * There is no adapter layer. An entry point takes `(const RadArgs*, RadStream)` and returns a
@@ -194,15 +187,15 @@ static inline int r3dh_aligned(const void* p, unsigned bytes) {
  *
  * A shim refuses in many places with the same few codes, so the engine's report names the kernel
  * and geometry but not the failing condition. R3DH_NO() wraps a refusal and prints its own line
- * when RAD_HALO_TRACE is set; otherwise it is the bare return plus one cached-flag load on a path
+ * when RAD_R3D_TRACE is set; otherwise it is the bare return plus one cached-flag load on a path
  * that is failing anyway. */
 static inline int r3dh_trace_on(void) {
     static int on = -1;
-    if (on < 0) { const char* e = std::getenv("RAD_HALO_TRACE"); on = (e && *e && *e != '0'); }
+    if (on < 0) { const char* e = std::getenv("RAD_R3D_TRACE"); on = (e && *e && *e != '0'); }
     return on;
 }
 static inline int r3dh_refused(int code, const char* file, int line) {
-    if (r3dh_trace_on()) std::fprintf(stderr, "[r4d] %s:%d refused -> %d\n", file, line, code);
+    if (r3dh_trace_on()) std::fprintf(stderr, "[r3d] %s:%d refused -> %d\n", file, line, code);
     return code;
 }
 #define R3DH_NO(code) r3dh_refused((code), __FILE__, __LINE__)
@@ -242,6 +235,10 @@ enum {
      * cannot be static_asserted against `r3dh_gemm_fp8a8_block()` (a function, not a macro), so
      * r3dh_gemm_fp8a8.hip checks it at launch. */
     R3DH_FP8_BLOCK = 128,
+    /* IQR's 8-bit format (IQ8R): int8 codes rotated 128 wide, one bf16 scale per row per 256 of K
+     * against an int8 activation with one f32 scale per (token, 256). Twice the int8 block, so a
+     * fold covers two 128-wide rotation blocks. */
+    R3DH_I8_GROUP_WIDE = 256,
     R3DH_WAVE     = 32,
     R3DH_NTILE    = 16     /* output rows per WMMA n-tile                          */
 };
@@ -264,7 +261,10 @@ enum {
     /* The same GEMM's 5-bit expert weight: per row, R3DH_DT_MOEW4's nibble plane of the codes' low
      * four bits (the magnitude), then the sign bits, one dword per 32 elements in the order the
      * kernel merges them (r3dh_layout.cpp, moew5_row). A row is 5K/8 bytes. */
-    R3DH_DT_MOEW5      = RAD_DT_PLUGIN_BASE + 8
+    R3DH_DT_MOEW5      = RAD_DT_PLUGIN_BASE + 8,
+    /* MOEW4's plane stored kb-major [kb][n][64 B]: kb = K/128 chunks, so one 64 B chunk of a row
+     * is contiguous across kb steps (R3DH_DT_MOEW4K). Byte count unchanged. */
+    R3DH_DT_MOEW4K     = RAD_DT_PLUGIN_BASE + 9
 };
 
 /* The grouped MoE GEMM's code tables, as the four dwords w4_e4m3's byte permutes read

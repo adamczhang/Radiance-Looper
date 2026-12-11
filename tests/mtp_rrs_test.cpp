@@ -33,6 +33,7 @@
  * have a known joint law.
  */
 #include "rad_test.h"
+#include "mtp_law_util.h"
 
 #include "rad_mtp_rrs.h"
 #include "rad_mtp_traversal.h"
@@ -48,63 +49,17 @@
 
 namespace {
 
-constexpr int V = 12;  /* the toy vocabulary: larger than the head's top 8, so the target has mass off Q's support */
+using rad_mtptest::V;
+using rad_mtptest::H;
+using rad_mtptest::Law;
+using rad_mtptest::child_hash;
+using rad_mtptest::sample_law;
+using rad_mtptest::make_draw;
 
-uint64_t H(uint64_t a) { return rad_mtp_rrs_mix(a); }
-
-/* The target's candidate plane at a prefix (ids and logits; some prefixes drop a token, as a
- * top-k / top-p would) and the head's shortlist (all V tokens, logits). The head is a noisy
- * version of the target, so acceptance is neither 0 nor 1. */
-struct Law {
-    int32_t pid[V];  float pval[V];  int pn = 0;      /* target candidates */
-    double  p[V];                                      /* the exact target law over tokens */
-    int32_t qid[8];  float qval[8];                    /* the head's shortlist */
-};
-
-double g_sharp = 1.0;   /* the laws' inverse temperature: a peaked target (T = 0.7 and a top-p) is the engine's regime */
+double g_sharp = 1.0;
 
 Law law_at(uint64_t prefix_hash, double head_noise) {
-    Law L;
-    float lt[V], lq[V];
-    for (int i = 0; i < V; ++i) {
-        lt[i] = (float)g_sharp * ((float)((H(prefix_hash * 131 + (uint64_t)i * 977 + 1) >> 40) % 3000) / 1000.0f - 1.5f);
-        const float nz = (float)((H(prefix_hash * 257 + (uint64_t)i * 331 + 7) >> 40) % 3000) / 1000.0f - 1.5f;
-        lq[i] = 0.75f * lt[i] + (float)(head_noise * g_sharp) * nz;
-    }
-    const uint64_t h = H(prefix_hash + 99);
-    const int drop = h % 3 == 0 ? (int)((h >> 8) % V) : -1;   /* a target token the filters removed */
-    double z = 0;
-    for (int i = 0; i < V; ++i) { L.p[i] = 0; if (i != drop) { L.pid[L.pn] = i; L.pval[L.pn++] = lt[i]; } }
-    for (int j = 0; j < L.pn; ++j) z += std::exp((double)L.pval[j]);
-    for (int j = 0; j < L.pn; ++j) L.p[L.pid[j]] = std::exp((double)L.pval[j]) / z;
-    /* the head reports its 8 best (descending, ties to the lower id): the rest of the vocabulary is
-     * off Q's support, where the target keeps its mass */
-    int ord[V];
-    for (int i = 0; i < V; ++i) ord[i] = i;
-    std::stable_sort(ord, ord + V, [&](int a, int b) { return lq[a] > lq[b]; });
-    for (int i = 0; i < 8; ++i) { L.qid[i] = ord[i]; L.qval[i] = lq[ord[i]]; }
-    return L;
-}
-
-uint64_t child_hash(uint64_t ph, int tok) { return H(ph * 1000003ull + (uint64_t)tok + 17); }
-
-/* A draw from the target law at the prefix: the ordinary pick. */
-int sample_law(const Law& L, uint64_t seed, uint64_t pos, uint64_t key) {
-    double u = rad_spechub_uniform(seed, pos, key);
-    int last = 0;
-    for (int i = 0; i < V; ++i) {
-        if (L.p[i] <= 0) continue;
-        last = i;
-        u -= L.p[i];
-        if (u < 0) return i;
-    }
-    return last;
-}
-
-RadMtpCoupleDraw make_draw(uint64_t seed, uint64_t base) {
-    RadMtpCoupleDraw d{};
-    d.seed = seed; d.base = base; d.seq = 1; d.card = 0; d.mode = 1;
-    return d;
+    return rad_mtptest::law_at(prefix_hash, head_noise, g_sharp);
 }
 
 /* The verify row of the real plugin code over one candidate plane and one bound state. */
@@ -1183,6 +1138,30 @@ int draft_depth_chain(Tree* t, uint64_t seed, uint64_t base, const DraftDepthCfg
         double st[RAD_MTP_COUPLE_MAX_ROUNDS];
         for (int r = 1; r <= cfg.max; ++r) st[r - 1] = draft_depth_stat(t->st[r - 1], r, cfg.stat);
         D = draft_depth_of(cfg, st, cfg.max);
+    } else if (ctl == 3 || ctl == 4) {
+        /* The block drafter's cut under --draft-depth-lawless (cfg.lawless). Round r >= 2 reads as
+         * having no law where its head's top mass is under ctl_thr: a function of x_1 .. x_{r-1},
+         * as a status -1 round's is. The walk below still reads the real states. ctl 3 is
+         * draft_depth_block_cut; ctl 4 is the fixed-cap form, min(lawless, max) for such a row,
+         * which can cut x_{r-1} by the law its own token gave round r. */
+        RadMtpCoupleState tmp[RAD_MTP_COUPLE_MAX_ROUNDS];
+        for (int r = 1; r <= cfg.max; ++r) {
+            tmp[r - 1] = t->st[r - 1];
+            double top = 0;
+            for (int i = 0; i < tmp[r - 1].count; ++i) top = std::max(top, (double)tmp[r - 1].q[i]);
+            if (r >= 2 && top < ctl_thr) tmp[r - 1].status = 0;
+        }
+        if (ctl == 3) {
+            D = draft_depth_block_cut(tmp, 1, cfg.min, cfg.max, cfg.stat, cfg.stop, cfg.lawless);
+        } else {
+            double conf = 1.0;
+            D = cfg.min;
+            for (int r = 1; r <= cfg.max; ++r) {
+                const double q = draft_depth_stat(tmp[r - 1], r, cfg.stat);
+                if (q < 0.0) { D = std::min(cfg.lawless, cfg.max); break; }
+                if (r <= cfg.min || conf >= cfg.stop) { D = r; conf *= q; } else break;
+            }
+        }
     } else {
         for (int r = 1; r <= cfg.max; ++r) {
             const RadMtpCoupleState& c = t->st[r - 1];
@@ -1307,6 +1286,87 @@ TEST(draft_depth_rule_decides_each_round_from_the_rounds_it_may_read) {
     CHECK(draft_depth_stat(st, 1, DRAFT_DEPTH_TOP) < 0);   /* another round's state */
     st.status = 0;
     CHECK(draft_depth_stat(st, 2, DRAFT_DEPTH_TOP) < 0);
+}
+
+/* The coupled block drafter's cut under --draft-depth-lawless (draft_depth_block_cut): the stop
+ * rule at lag 0 over the row's states, and a row with no law verifies at least the lawless count. */
+TEST(block_drafter_cut_is_the_stop_rule_and_a_row_with_no_law_verifies_the_lawless_count) {
+    auto mk = [](RadMtpCoupleState* st, const double* s, int n) {
+        for (int r = 1; r <= n; ++r) {
+            RadMtpCoupleState& c = st[r - 1];
+            c = RadMtpCoupleState{};
+            c.round = r; c.count = 1; c.x = 40 + r; c.ids[0] = c.x; c.q[0] = (float)s[r - 1];
+            c.status = s[r - 1] < 0 ? 0 : 1;
+            if (s[r - 1] < 0) c.q[0] = 0;
+        }
+    };
+    RadMtpCoupleState st[8];
+    /* with every round's law the cut is draft_depth_of at lag 0, over many statistic vectors */
+    uint64_t h = 0x9e3779b97f4a7c15ull;
+    for (int it = 0; it < 2000; ++it) {
+        double s[7];
+        for (int i = 0; i < 7; ++i) {
+            h = H(h + (uint64_t)i);
+            /* as the state holds it (FP32), so both sides multiply the same numbers */
+            s[i] = (double)(float)(0.05 + 0.95 * (double)(h >> 40) / (double)(1ull << 24));
+        }
+        mk(st, s, 7);
+        const int mx = 1 + it % 7, mn = 1 + (it / 7) % 3;
+        const double stop = 0.1 * (double)(it % 10);
+        for (int stat = 0; stat < 2; ++stat) {
+            DraftDepthCfg c = depth_cfg(mx, 0, stat, stop, std::min(mn, mx));
+            CHECK_EQ(draft_depth_block_cut(st, 1, mn, mx, stat, stop, 4), draft_depth_of(c, s, 7));
+        }
+    }
+    /* a greedy row (no law at any round): the lawless count, bounded by max, at least min */
+    const double g[7] = { -1, -1, -1, -1, -1, -1, -1 };
+    mk(st, g, 7);
+    CHECK_EQ(draft_depth_block_cut(st, 1, 1, 7, DRAFT_DEPTH_TOP, 0.85, 4), 4);
+    CHECK_EQ(draft_depth_block_cut(st, 1, 1, 3, DRAFT_DEPTH_TOP, 0.85, 4), 3);
+    CHECK_EQ(draft_depth_block_cut(st, 1, 5, 7, DRAFT_DEPTH_TOP, 0.85, 4), 5);
+    CHECK_EQ(draft_depth_block_cut(st, 1, 1, 7, DRAFT_DEPTH_PATH, 0.85, 7), 7);
+    /* a sampled row whose round 4 has no law after rounds 1..3 were kept: never under 3 */
+    const double m[7] = { 0.99, 0.99, 0.99, -1, 0.99, 0.99, 0.99 };
+    mk(st, m, 7);
+    CHECK_EQ(draft_depth_block_cut(st, 1, 1, 7, DRAFT_DEPTH_TOP, 0.5, 1), 3);
+    CHECK_EQ(draft_depth_block_cut(st, 1, 1, 7, DRAFT_DEPTH_TOP, 0.5, 4), 4);
+    CHECK_EQ(draft_depth_block_cut(st, 1, 1, 7, DRAFT_DEPTH_TOP, 0.5, 6), 6);
+    /* ... and when the stop rule ends the chain first, the later lawless round is never read */
+    const double e[7] = { 0.9, 0.3, 0.9, -1, 0.9, 0.9, 0.9 };
+    mk(st, e, 7);
+    CHECK_EQ(draft_depth_block_cut(st, 1, 1, 7, DRAFT_DEPTH_TOP, 0.5, 6), 2);
+    /* the states at the engine's pitch: rows interleaved, round r of row i at [(r - 1) * pitch + i] */
+    RadMtpCoupleState wide[16];
+    mk(st, m, 7);
+    for (int r = 0; r < 7; ++r) { wide[2 * r] = RadMtpCoupleState{}; wide[2 * r + 1] = st[r]; }
+    CHECK_EQ(draft_depth_block_cut(wide + 1, 2, 1, 7, DRAFT_DEPTH_TOP, 0.5, 1), 3);
+    CHECK_EQ(draft_depth_block_cut(wide, 2, 1, 7, DRAFT_DEPTH_TOP, 0.5, 2), 2);   /* row 0: no law */
+    CHECK_EQ(draft_depth_block_cut(st, 1, 1, 0, DRAFT_DEPTH_TOP, 0.5, 2), 0);
+}
+
+/* A round past the first has no law where its head's top mass is under this: about half the chains
+ * of the toy's laws meet such a round (depth shares 0.52 / 0.12 / 0.07 / 0.28 at max 4). */
+constexpr double kLawlessThr = 0.3;
+
+/* The cut keeps the target law where rounds past the first lose their law by the path (ctl 3), and
+ * the fixed-cap form, which cuts back to the lawless count whatever was kept, does not (ctl 4). */
+TEST(block_drafter_lawless_cut_keeps_the_target_law_and_a_fixed_cap_does_not) {
+    const int trials = 200000;
+    g_sharp = 2.0;
+    for (int trav = 0; trav < 2; ++trav) {
+        DraftDepthCfg cfg = depth_cfg(4, 0, DRAFT_DEPTH_TOP, 0.0);
+        cfg.lawless = 1;
+        const DepthRun ok  = run_depth(cfg, trav != 0, trials, 0.6, 3, kLawlessThr);
+        const DepthRun bad = run_depth(cfg, trav != 0, trials, 0.6, 4, kLawlessThr);
+        std::printf("  block cut (%s): z3=%.2f z1=%.2f depth %.2f shares %.2f %.2f %.2f %.2f | fixed-cap form "
+                    "z3=%.1f z1=%.1f depth %.2f\n", trav ? "traversal" : "rowwise", ok.z3, ok.z1,
+                    ok.mean_depth, ok.share[1], ok.share[2], ok.share[3], ok.share[4], bad.z3, bad.z1,
+                    bad.mean_depth);
+        CHECK(ok.z3 < 4.5); CHECK(ok.z1 < 4.5);
+        CHECK(ok.share[1] > 0.05); CHECK(ok.share[4] > 0.05);
+        CHECK(bad.z3 > 20.0 || bad.z1 > 20.0);
+    }
+    g_sharp = 1.0;
 }
 
 TEST(adaptive_chain_depth_keeps_the_target_law) {
@@ -2027,6 +2087,43 @@ TEST(suffix_steps_beside_adaptive_depth_chains_emit_the_target_law) {
     g_suffix_visible = false;
     g_sharp = 1.0;
     CHECK(worst > 8.0);
+}
+
+TEST(draft_depth_tracks_rounds_past_eight) {
+    CHECK_EQ((int)DraftDepthCfg::kCalRounds, (int)RAD_MTP_COUPLE_MAX_ROUNDS);
+    CHECK(RAD_MTP_COUPLE_MAX_ROUNDS >= 15);
+
+    DraftDepthRow r{};
+    for (int round = 1; round <= RAD_MTP_COUPLE_MAX_ROUNDS; ++round)
+        draft_depth_observe(&r, round, 0.9);
+    CHECK_EQ(r.seen, (int)RAD_MTP_COUPLE_MAX_ROUNDS);
+    for (int i = 0; i < RAD_MTP_COUPLE_MAX_ROUNDS; ++i)
+        CHECK(std::fabs((double)r.s[i] - 0.9) < 1e-5);
+
+    const double c8  = draft_depth_conf(r, 8);
+    const double c12 = draft_depth_conf(r, 12);
+    const double c15 = draft_depth_conf(r, 15);
+    CHECK(std::fabs(c8  - std::pow(0.9,  8)) < 1e-4);
+    CHECK(std::fabs(c12 - std::pow(0.9, 12)) < 1e-4);
+    CHECK(std::fabs(c15 - std::pow(0.9, 15)) < 1e-4);
+
+    /* Online calibration must update buckets past round 8 (j = 10..15, m > 8). */
+    DraftDepthCfg cfg{};
+    cfg.on = true;
+    DraftDepthOnline on{};
+    draft_depth_online_begin(cfg, &on);
+    draft_depth_online_chain(cfg, &on, /*depth=*/RAD_MTP_COUPLE_MAX_ROUNDS,
+                             /*rule_depth=*/0, /*accepted=*/12,
+                             r.s, RAD_MTP_COUPLE_MAX_ROUNDS);
+    double sum_round_12 = 0.0, sum_round_15 = 0.0;
+    for (int t = 0; t < 3; ++t) {
+        for (int k = 0; k < DraftDepthOnline::kK; ++k) {
+            sum_round_12 += on.cn[t][12][k];
+            sum_round_15 += on.cn[t][15][k];
+        }
+    }
+    CHECK(sum_round_12 > 0.0);
+    CHECK(sum_round_15 > 0.0);
 }
 
 RAD_TEST_MAIN()

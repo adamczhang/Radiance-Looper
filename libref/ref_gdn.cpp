@@ -46,6 +46,7 @@
  */
 #include "ref_common.h"
 #include "ref_ops.h"
+#include "rad_gdn_anchor.h"
 
 #include <algorithm>
 
@@ -269,18 +270,24 @@ int ref_gdn_conv_prep(const RadArgs* a, RadStream) {
     }
 
     /* ---- phase 2: the l2 norm over each q and k head, reading the rounded conv output -------- */
+    /* Only touch active rows inside [cu[n], cu[n+1]) so a shifted cu[0] > 0 leaves prior rows
+     * untouched (e.g. mixed prefill+decode steps or pipelined pieces). */
     REF_PAR_FOR(T * Hg * K * 2)
-    for (int64_t th = 0; th < T * Hg * 2; ++th) {
-        const int64_t which = th / (T * Hg);
-        const int64_t rest = th % (T * Hg);
-        const int64_t t = rest / Hg, h = rest % Hg;
+    for (int64_t nh = 0; nh < N * Hg * 2; ++nh) {
+        const int64_t which = nh / (N * Hg);
+        const int64_t rest = nh % (N * Hg);
+        const int64_t n = rest / Hg, h = rest % Hg;
+        const int64_t bos = cu_at(cu, n), eos = cu_at(cu, n + 1);
+        if (eos <= bos) continue;
         const RadTensor* z = which ? k : q;
         const V3& zv = which ? kv : qv;
-        float ss = 0.0f;
-        for (int64_t d = 0; d < K; ++d) { float u = ldt(z, at3(zv, t, h, d)); ss += u * u; }
-        const float inv = 1.0f / std::sqrt(ss + l2eps);
-        for (int64_t d = 0; d < K; ++d)
-            stt(z, at3(zv, t, h, d), ldt(z, at3(zv, t, h, d)) * inv);
+        for (int64_t t = bos; t < eos; ++t) {
+            float ss = 0.0f;
+            for (int64_t d = 0; d < K; ++d) { float u = ldt(z, at3(zv, t, h, d)); ss += u * u; }
+            const float inv = 1.0f / std::sqrt(ss + l2eps);
+            for (int64_t d = 0; d < K; ++d)
+                stt(z, at3(zv, t, h, d), ldt(z, at3(zv, t, h, d)) * inv);
+        }
     }
 
     /* ---- phase 3: the gate, its per-chunk cumsum, and beta ----------------------------------- */
@@ -689,12 +696,11 @@ int ref_gdn_chunk_scan(const RadArgs* a, RadStream) {
  * it. A smaller head's block holds fewer tokens' factors (a 16 x 16 head: 7), so `tmax` is as many
  * as fit before the stamp; a step, or an accepted prefix, longer than that is refused. */
 struct AnchorLayout {
-    static constexpr int64_t kTmax = 16;
     int64_t groups, fstr, vb, gb, tmax, mark;
     AnchorLayout(int64_t K, int64_t V)
-        : groups((V + 31) / 32), fstr(groups * K + V + 2 * groups), vb(groups * K),
-          gb(groups * K + V), tmax(std::min<int64_t>(kTmax, (V * K - 1) / fstr)),
-          mark(tmax * fstr) {}
+        : groups(rad_gdn_anchor_groups(V)), fstr(rad_gdn_anchor_fstr(K, V)), vb(groups * K),
+          gb(groups * K + V), tmax(rad_gdn_anchor_tmax(K, V)),
+          mark(rad_gdn_anchor_mark(K, V)) {}
     /* The anchor's column, from the stamp at the factor block's `mark`. */
     int anchor_col(const RadTensor* st, int64_t fb) const {
         const int m = (int)(ldt(st, fb + mark) + 0.5f) - 1;

@@ -5,7 +5,7 @@
  * `namespace qwen4exp_fp8`, after `Layer` (a LoopLayer holds one) and ahead of `Model` (which holds
  * a Loop). The functions over the Model are in loop_qwen4exp.inc.h.
  *
- * The loop, as built (plan/looped-qfn/out/spike/SPIKE.md sections 1, 4 and 5):
+ * The loop, as built (overview and settings in docs/LOOP.md):
  *
  *   layers 0 .. core_start-1          stock
  *   anchor = h                        one copy of the wide stream (loop_scale_cols without scale)
@@ -36,6 +36,13 @@
  *
  * Nothing here exists when the adapter is absent or T is 1: `on` is false, declare adds no group
  * binding, buffer or op, and the step issues the stock program.
+ *
+ * Multi-block (docs/LOOP.md, Multi-block): the adapter may list several blocks, each with its own core range,
+ * T and LoRA / entry / mixer set (tensors under "blocks.{k}."), in layer order and disjoint; the
+ * coda follows the last. Each block runs the loop above over its own core with its own anchor (the
+ * stream entering it, after the previous block's last pass); a block of one pass with LoRAs runs
+ * them once on the real layers (the one-pass mode, per block). A single-block adapter is block 0
+ * and declares and issues exactly what it did before blocks existed.
  */
 #ifndef LOOPED_QFN_LOOP_QWEN4EXP_H
 #define LOOPED_QFN_LOOP_QWEN4EXP_H
@@ -59,10 +66,12 @@ namespace qwen4exp_fp8 {
 using namespace rad::arch;
 
 /* The virtual layer id of core layer `l` in pass p >= 1, used only as a KV operand: unique in
- * every group and clear of the trunk's ids and the MTP head's (n_layer). */
+ * every group and clear of the trunk's ids and the MTP head's (n_layer). `off`: the extra layers
+ * of the blocks before this one, sum over j < k of (T_j - 1) * n_j (0 for the first block), so the
+ * blocks' ranges follow one another. */
 constexpr int kLoopVlBase = 64;
-inline int loop_vl(int p, int l, int core_start, int n_core) {
-    return kLoopVlBase + (p - 1) * n_core + (l - core_start);
+inline int loop_vl(int p, int l, int core_start, int n_core, int off = 0) {
+    return kLoopVlBase + off + (p - 1) * n_core + (l - core_start);
 }
 
 /* One lora_expand: `t`'s first R columns against B [N, R] into columns [col0, col0 + N) of `y`. */
@@ -131,15 +140,60 @@ struct LoopLayer {
     Layer    lay;
 };
 
+/* One loop block: a core range, its passes, and what its extra passes issue. The shared scratch
+ * (b_cat, b_zmix, b_tent, b_t, b_delta) is the Loop's, sized for the largest block; what reads or
+ * writes the block's own anchor, or whose shape is the block's core length, is the block's. */
+struct LoopBlock {
+    int  k = 0;
+    std::string name, prefix;               /* loopq::BlockCfg: the sidecar's name, "blocks.{k}." */
+    int  start = 0, end = 0;                /* the core [start, end) */
+    int  T = 1;                             /* passes; 1: no entry, mixers or extra pass */
+    int  vl_off = 0;                        /* loop_vl's `off` */
+    /* T 1 with LoRAs: the block's LoRAs once on the real layers (pass slot (0, 0), as T = 2's
+     * pass 1). T 1 without any: nothing (the stock layers). */
+    bool onepass = false;
+    int  n() const { return end - start; }
+    bool loops() const { return T > 1; }
+    int  vl(int p, int l) const { return loop_vl(p, l, start, n(), vl_off); }
+
+    rad_buf b_anchor = 0;                   /* PERSIST: the stream entering the block */
+    rad_op  op_entry_pre = 0, op_copy = 0;  /* read / write b_anchor */
+    rad_op  op_mix_shrink = 0;              /* R = n * R_mix */
+    rad_op  op_rms_mix = 0;                 /* v4: reads b_anchor */
+    const float*    ent_ws = nullptr;       /* [D] */
+    const uint16_t* ent_A = nullptr;        /* [R_ent, 2D] */
+    const uint16_t* ent_B = nullptr;        /* [D, R_ent] */
+    const uint16_t* mix_A = nullptr;        /* [n * R_mix, D] */
+    std::vector<const float*> ent_gs, ent_gm;       /* [T-1] x [D] */
+    std::vector<std::vector<LoopLayer>> pass;       /* [T-1][n], or [1][n] one-pass */
+};
+
 struct Loop {
     bool on = false;
-    int  T = 1;
-    int  core_start = 0, core_end = 0, n_coda = 0;
-    int  n_core() const { return core_end - core_start; }
+    int  T = 1;                 /* the largest block's passes (a single block's T) */
+    /* v4's forward math (loop_adapter.h): the entry's and mixers' deltas RMS-matched (loopk's
+     * loop_rms_mix), the gates tanh-bounded (the folds). */
+    bool v4 = false;
+    /* RADIANCE_LOOP_ONEPASS=1 with T = 1: the adapter's LoRAs in one pass (core LoRAs at pass
+     * slot (0, 0) as at T = 2's pass 1, coda LoRAs), no entry, mixers or extra pass (jasontitus
+     * `control_t1`: a LoRA-only adapter trained for one pass, the T = 1 control). */
+    bool onepass = false;       /* every block is one-pass (no extra pass anywhere) */
+    int  coda_start = 0, n_coda = 0;
+    /* The blocks, in layer order; sized once at resolve (a LoopLayer's hooks point into them). */
+    std::vector<LoopBlock> blocks;
+    /* Each real layer's block, -1 none. */
+    std::vector<int> blk_of;
+    bool any_loop() const {
+        for (const LoopBlock& b : blocks) if (b.loops()) return true;
+        return false;
+    }
     /* Whether the control vector's projection also follows a looped pass's FFN write. Strata
-     * applies it on every pass (plan/looped-qfn/out/ref/STRATA-CVEC.md), which is also the stock
+     * applies it on every pass (after each pass's FFN write), which is also the stock
      * layer's own semantics; RADIANCE_LOOP_CVEC=pass0 keeps it to pass 0. */
     bool cvec_in_passes = true;
+    /* The DFlash2 taps inside the core: each pass overwrites them (true, the default), or pass 0's
+     * stay (RADIANCE_LOOP_TAPS=pass0). */
+    bool taps_last = true;
     /* RADIANCE_LOOP_DUMP (loop_qwen4exp.inc.h): steps dumped so far on this rank, and the step
      * being dumped (-1: none). Debugging only; touched by the rank's own thread. */
     mutable int dump_step = 0, dump_cur = -1;
@@ -147,10 +201,11 @@ struct Loop {
     std::string path;                          /* the adapter file, for the load line */
 
     int64_t D = 0, R_mix = 0, R_ent = 0, t_pitch = 0;
+    int64_t zmix_cols = 0;                  /* b_zmix's width: the largest looping block's n * R_mix */
     rad_buf b_h = 0;
-    rad_buf b_anchor = 0, b_cat = 0, b_zmix = 0, b_tent = 0, b_t = 0;      /* PERSIST */
-    rad_op  op_entry_pre = 0, op_scale = 0, op_copy = 0;
-    rad_op  op_ent_shrink = 0, op_ent_expand = 0, op_mix_shrink = 0, op_mix_expand = 0;
+    rad_buf b_cat = 0, b_zmix = 0, b_tent = 0, b_t = 0;      /* PERSIST */
+    rad_op  op_scale = 0;
+    rad_op  op_ent_shrink = 0, op_ent_expand = 0, op_mix_expand = 0;
     /* A mixer's one-launch form, for steps of at most `fused_rows` rows (as the sites' forms:
      * RADIANCE_LOOP_FUSED_ROWS, default 64; 0: never). */
     rad_op  op_mix_apply = 0;
@@ -159,26 +214,50 @@ struct Loop {
      * the mixer's loop_expand declared for every height. */
     bool    wide = true, wide_mix = true;
     rad_op  op_mix_wide = 0;
+    /* v4: the deltas land in `b_delta` (f32, PERSIST) through loop_expand with k1 = 0 (an
+     * overwrite), then loop_rms_mix adds them, RMS-matched, into `h`. */
+    rad_buf b_delta = 0;
+    rad_op  op_v4_ent_exp = 0, op_v4_mix_exp = 0;
+    const float* zeros = nullptr;           /* [D] zeros: loop_expand's overwrite k1 */
 
     /* The rank's device allocation and the arrays in it. */
     void*   dev = nullptr;
     int64_t dev_bytes = 0;
     const int32_t*  slot0 = nullptr;        /* [max_tok] zeros: every row takes slot 0 */
     const float*    ones = nullptr;         /* [max N] ones: a LoRA expand's scale */
-    const float*    ent_ws = nullptr;       /* [D] */
-    const uint16_t* ent_A = nullptr;        /* [R_ent, 2D] */
-    const uint16_t* ent_B = nullptr;        /* [D, R_ent] */
-    const uint16_t* mix_A = nullptr;        /* [n_core * R_mix, D] */
-    std::vector<const float*> ent_gs, ent_gm;       /* [T-1] x [D] */
 
-    std::vector<std::vector<LoopLayer>> pass;       /* [T-1][n_core] */
     std::vector<LoopLayer> coda;                    /* [n_coda] */
 
-    /* Whether the adapter puts a LoRA on layer l (a core layer in a pass, or a coda layer). */
-    bool touches(int64_t l) const { return on && l >= core_start && l < core_end + n_coda; }
+    /* Layer l's block, or null. */
+    const LoopBlock* block_at(int64_t l) const {
+        if (!on || l < 0 || l >= (int64_t)blk_of.size() || blk_of[(size_t)l] < 0) return nullptr;
+        return &blocks[(size_t)blk_of[(size_t)l]];
+    }
+    /* The looping block (T > 1) that holds layer l. */
+    const LoopBlock* looped_at(int64_t l) const {
+        const LoopBlock* b = block_at(l);
+        return b && b->loops() ? b : nullptr;
+    }
+    /* The looping block that starts right behind layer l (its anchor is copied there). */
+    const LoopBlock* anchor_after(int64_t l) const {
+        const LoopBlock* b = looped_at(l + 1);
+        return b && b->start == l + 1 ? b : nullptr;
+    }
+    /* Whether the adapter puts a LoRA on layer l (a core layer in a pass or a one-pass block, or
+     * a coda layer). */
+    bool touches(int64_t l) const {
+        if (!on) return false;
+        if (const LoopBlock* b = block_at(l); b && (b->loops() || b->onepass)) return true;
+        return l >= coda_start && l < coda_start + n_coda;
+    }
+    /* A one-pass block's LoRA copy of layer l. */
+    const LoopLayer* onepass_at(int64_t l) const {
+        const LoopBlock* b = block_at(l);
+        return b && b->onepass ? &b->pass[0][(size_t)(l - b->start)] : nullptr;
+    }
     const LoopLayer* coda_at(int64_t l) const {
-        return on && l >= core_end && l < core_end + n_coda ? &coda[(size_t)(l - core_end)]
-                                                            : nullptr;
+        return on && l >= coda_start && l < coda_start + n_coda ? &coda[(size_t)(l - coda_start)]
+                                                                : nullptr;
     }
 };
 

@@ -9,6 +9,7 @@
 #include <deque>
 #include <map>
 #include <mutex>
+#include <set>
 
 namespace lq {
 
@@ -157,6 +158,28 @@ GramCache& gram_cache() {
     return c;
 }
 
+/* Every weight a calibrated fit found no Hessian for, once per name in insertion order: the fit
+ * became round-to-nearest, and rad-convert reports the total at the end of a convert (lq_hess.h,
+ * calib_miss_count). A deque keeps earlier names' bytes stable as later ones arrive; the lock is
+ * needed because rad-convert quantises several weights at once. */
+struct MissRecord {
+    std::mutex mu;
+    std::deque<std::string> names;
+    std::set<std::string> seen;      /* gptq misses the same weight in up to three phases */
+};
+
+MissRecord& misses() {
+    static MissRecord m;
+    return m;
+}
+
+void note_miss(const char* name) {
+    MissRecord& m = misses();
+    std::lock_guard<std::mutex> lk(m.mu);
+    if (!m.seen.insert(name).second) return;
+    m.names.emplace_back(name);
+}
+
 /* A panel is CB columns of H over all K rows, packed into a K x CB buffer so each k step reads one
  * contiguous line instead of striding K floats; this keeps the product compute-bound (3-5x faster
  * than unpacked). A row block is RB rows of D held as RB*CB register accumulators: 8 x 32 under
@@ -228,6 +251,7 @@ void blocked(const float* D, int64_t R, int64_t K, const float* H, float* G,
     }
 }
 
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
 __attribute__((target("avx512f")))
 void run_avx512(const float* D, int64_t K, const float* H, int64_t j0, float* G, int64_t b0,
                 int64_t b1, float* pack) {
@@ -238,6 +262,7 @@ void run_avx2(const float* D, int64_t K, const float* H, int64_t j0, float* G, i
               int64_t b1, float* pack) {
     task<4, 16>(D, K, H, j0, G, b0, b1, pack);
 }
+#endif
 void run_base(const float* D, int64_t K, const float* H, int64_t j0, float* G, int64_t b0,
               int64_t b1, float* pack) {
     task<4, 8>(D, K, H, j0, G, b0, b1, pack);
@@ -358,6 +383,7 @@ Gram calib_gram(const char* dir, const char* name, int64_t K, int64_t domain, co
         std::vector<double> acc;
         found = calib_sum(dir, stem, K, domain, &acc);
         if (!found) {
+            note_miss(name);
             std::fprintf(stderr, "libquant: no calibration for '%s' in %s (looked for "
                                  "gram.r*.%s.bin); %s rounds it to nearest\n", name, dir,
                          stem.c_str(), who);
@@ -374,7 +400,11 @@ Gram calib_gram(const char* dir, const char* name, int64_t K, int64_t domain, co
     GramCache& c = gram_cache();
     std::lock_guard<std::mutex> lk(c.mu);
     auto it = c.g.find(key);
-    if (it != c.g.end()) return it->second;
+    if (it != c.g.end()) {
+        if (!it->second) note_miss(name);   /* the stderr line was written once per stem; this
+                                               weight's fit is missing too, per weight */
+        return it->second;
+    }
     Gram h = read();
     if (h)
         std::fprintf(stderr, "libquant: %s reads '%s' against %d calibration file(s), K=%lld\n",
@@ -388,12 +418,36 @@ Gram calib_gram(const char* dir, const char* name, int64_t K, int64_t domain, co
     return h;
 }
 
+void calib_note_missing(const char* name) { note_miss(name); }
+
+size_t calib_miss_count() {
+    MissRecord& m = misses();
+    std::lock_guard<std::mutex> lk(m.mu);
+    return m.names.size();
+}
+
+size_t calib_miss_names(const char** out, size_t n) {
+    if (!out || !n) return 0;
+    MissRecord& m = misses();
+    std::lock_guard<std::mutex> lk(m.mu);
+    size_t i = 0;
+    for (const std::string& s : m.names) {
+        if (i == n) break;
+        out[i++] = s.c_str();
+    }
+    return i;
+}
+
 void mat_hess(const float* D, int64_t R, int64_t K, const float* H, float* G) {
     if (R <= 0 || K <= 0) return;
     int64_t rf = 0, cf = 0;
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
     if (__builtin_cpu_supports("avx512f")) blocked<8, 32>(D, R, K, H, G, run_avx512, &rf, &cf);
     else if (__builtin_cpu_supports("avx2")) blocked<4, 16>(D, R, K, H, G, run_avx2, &rf, &cf);
     else blocked<4, 8>(D, R, K, H, G, run_base, &rf, &cf);
+#else
+    blocked<4, 8>(D, R, K, H, G, run_base, &rf, &cf);
+#endif
     /* The column edge of the blocked rows, then the row edge across every column. */
     if (cf < K && rf > 0) {
 #ifdef _OPENMP

@@ -844,9 +844,12 @@ struct IqrPre {
                 __hip_atomic_fetch_add(decoded, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
         }
         if (tid == 0)
-            while (__hip_atomic_load(decoded, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < 8u)
+            while (__hip_atomic_load(decoded, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < 8u)
                 __builtin_amdgcn_s_sleep(2);
         __syncthreads();
+        /* Every wave, not only thread 0's: a workgroup's waves can sit on both CUs of a WGP, each
+         * with its own GL0 vector cache, before gemm_8a8_prefill_body reads fragp / sc. */
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
     }
 
     __device__ void end(uint32_t bn) const {
@@ -870,7 +873,7 @@ void iqr_prefill_kernel(IqrPre<F> pre, const uint8_t* __restrict__ A, const floa
     if constexpr (F::SC == kRowF32) {
         constexpr Form f{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
         const uint8_t* const sb = pre.c.S;
-        gemm_8a8_prefill_body<32, IqrPre<F>, true>(
+        gemm_8a8_prefill_body<0, IqrPre<F>, true>(
             A, Sa, W, Sw, C, M, K, N, a_ld, sa_ld, sw_ld, pre, (const float*)sb,
             (const float*)(sb + cf_off(f, N, K)));
     } else {
@@ -1169,7 +1172,7 @@ int m64_part(const Operands& g, void* scratch, long long scratch_bytes, int spli
 }  // namespace
 
 extern "C" int R4D_IQR_CAT(r4d_iqr_m64_p, R4D_IQR_PART)(const RadArgs* a, RadStream s) {
-    Operands g;
+    Operands g{};
     const int rc = operands(a, &g);
     if (rc != RAD_OK) return rc;
     if (g.M > 64) return R4D_NO(RAD_E_SHAPE);
@@ -1224,6 +1227,7 @@ int gated_operands(const RadArgs* a, Operands* g, GatedOut* go) {
         return R4D_NO(RAD_E_ALIGN);
     const Form f = form(g->word);
     if (is_trellis(f.kind) && g->N % ((long long)1 << f.lrun)) return R4D_NO(RAD_E_SHAPE);
+    g->chain = r4d_geti_or(a, "chain", 0) != 0;
     go->Q = (int8_t*)q->data;
     go->S = (float*)sc->data;
     go->Yb = yb ? (uint16_t*)yb->data : nullptr;
@@ -1261,8 +1265,8 @@ extern "C" int64_t r4d_rad_gemm_iqr_gated_scratch(const RadArgs* a) {
 #endif
 
 extern "C" int R4D_IQR_CAT(r4d_iqr_gated_p, R4D_IQR_PART)(const RadArgs* a, RadStream s) {
-    Operands g;
-    GatedOut go;
+    Operands g{};
+    GatedOut go{};
     const int rc = gated_operands(a, &g, &go);
     if (rc != RAD_OK) return rc;
     if (!a->scratch || (long long)a->scratch_bytes < align256(g.M * (g.N / 2) * 2))
@@ -1291,7 +1295,7 @@ extern "C" int64_t r4d_rad_gemm_iqr_tiled_scratch(const RadArgs* a) {
 #endif
 
 extern "C" int R4D_IQR_CAT(r4d_iqr_tiled_p, R4D_IQR_PART)(const RadArgs* a, RadStream s) {
-    Operands g;
+    Operands g{};
     const int rc = operands(a, &g);
     if (rc != RAD_OK) return rc;
     if (g.N % kBlock) return R4D_NO(RAD_E_SHAPE);

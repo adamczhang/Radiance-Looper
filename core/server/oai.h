@@ -43,6 +43,7 @@ struct ApiError {
 };
 
 ApiError err_bad(const std::string& param, const std::string& why);
+ApiError err_not_found(const std::string& param, const std::string& msg);
 ApiError err_unsupported(const std::string& param, const std::string& why);
 ApiError err_forbidden(const std::string& why);
 ApiError err_not_implemented(const std::string& what);
@@ -61,7 +62,7 @@ std::string json_dump(const json& j);
 
 /* ================================================================== a parsed request */
 
-enum class Endpoint { Chat, Completion, Embedding, Rerank };
+enum class Endpoint { Chat, Completion, Embedding, Rerank, Classify };
 
 /* The API a chat request came in through, which decides the shape of its answer. Every shape is
  * parsed into the same chat request (Anthropic's is translated first, anthropic_to_chat) and
@@ -144,6 +145,8 @@ struct OaiRequest {
     bool want_logprobs = false;
 
     bool tools_present = false;
+    /* Resolved per-request reasoning_effort (e.g. "low", "medium", "high"), empty if unset. */
+    std::string reasoning_effort;
     /* OpenAI's deprecated functions API: the request sent `functions`, so the reply carries its
      * call as `function_call` (one at most) and ends in finish_reason "function_call". */
     bool legacy_functions = false;
@@ -176,13 +179,19 @@ struct OaiRequest {
     std::vector<json> rerank_documents;
     int64_t top_n = 0;
     bool return_documents = true;
+    /* /classify: vLLM's `use_activation`; false answers the logits the model's pooled row holds. */
+    bool use_activation = true;
 
     /* `images_config`: which of the checkpoint's picture modes a request's pictures get, and the
      * sizes it states (Unlimited-OCR's gundam and base modes). 0 keeps the processor's choice
      * (mm::ImageMode::Default). */
     int32_t image_mode = 0, image_base_size = 0, image_size = 0;
 
-    int  n_choices() const { return (int)prompts.size() * n; }
+    int64_t n_choices() const {
+        if (n <= 0 || prompts.empty()) return 0;
+        if ((uint64_t)prompts.size() > (uint64_t)INT64_MAX / (uint64_t)n) return INT64_MAX;
+        return (int64_t)prompts.size() * (int64_t)n;
+    }
 };
 
 /* The most questions one System One or Mica request may carry. Each question is a prompt of its
@@ -203,6 +212,8 @@ struct OaiLimits {
     /* The most any request may generate; a larger max_tokens is clamped, not refused. 0 = none. */
     int64_t     max_tokens_cap = 0;
     int         max_n = 8;
+    /* Maximum batch size accepted before per-item tokenization/decoding (0 = uncapped). */
+    int64_t     max_batch = 0;
     /* How many stop strings a request may send, and how long each may be. */
     int64_t     max_stops = 64;
     int64_t     max_stop_bytes = 4096;
@@ -248,6 +259,9 @@ struct OaiLimits {
      * leaves no answer. Applied only to a request that names no budget, and only where the
      * reply's reasoning block can be counted. */
     int64_t     default_thinking_budget = -1;
+
+    /* Body-token bounds keyed by the effective effort, after reasoning_effort_map. */
+    std::map<std::string, ThinkingTokenRange> reasoning_effort_budgets;
 
     /* The sampler a request that sends no sampler fields is served with, field by field.
      *
@@ -302,10 +316,16 @@ void map_reasoning_effort(const OaiLimits& lim, ChatRenderOptions* opt);
  * answers. */
 std::vector<std::string> probe_off_efforts(const IChatTemplate& chat);
 
-/* An off word ("none" or "minimal") onto a render: the template's own level when it takes the
- * word, enable_thinking = false otherwise. A `reasoning_effort` already in the kwargs is kept
- * unless `replace`. Shared with `radiance diagnose`, which renders the deployment's default
- * without a server. */
+/* True for the effort words that mean "no thinking": "none", "minimal", and the client alias
+ * "off" (sent by llama.cpp and OpenAI-compatible harnesses as an alias of "none"). */
+inline bool is_off_effort(const std::string& word) {
+    return word == "none" || word == "minimal" || word == "off";
+}
+
+/* An off word ("none", "minimal", or "off") onto a render: the template's own level when it takes
+ * the word ("off" follows "none"), enable_thinking = false otherwise. A `reasoning_effort` already
+ * in the kwargs is kept unless `replace`. Shared with `radiance diagnose`, which renders the
+ * deployment's default without a server. */
 void apply_off_effort(const std::vector<std::string>& template_off, const std::string& word,
                       bool replace, ChatRenderOptions* opt);
 
@@ -319,11 +339,17 @@ std::string off_efforts_note(const std::vector<std::string>& template_off);
 ApiError template_refusal(const ChatRenderOptions& opt, const OaiLimits& lim, int rs,
                           const std::string& why);
 
+/* Reject tool_calls[].{function.,}arguments and tool-role content strings that nest past
+ * kJsonMaxDepth before handing messages to the chat template layer. */
+int check_template_json(const Json& msg, const std::string& role, ApiError* err);
+
 /* True when `v` is legal for the sampler field a request spells `field`; otherwise `why` states
  * the legal set as a 400 would. The same table checks requests and the command-line flag that
  * sets the field's default, so an accepted default is always servable. A field with no bounds
  * takes any value. */
 bool sampler_value_ok(const char* field, double v, std::string* why);
+
+class DocReader;   /* documents.h */
 
 struct OaiDeps {
     ITokenizer*       tok = nullptr;
@@ -331,6 +357,7 @@ struct OaiDeps {
     IGrammarCompiler* grammar = nullptr;
     IMultimodal*      mm = nullptr;
     IEmbedder*        embed = nullptr;
+    DocReader*        docs = nullptr;   /* file parts; null refuses them */
 };
 
 /* The request-key policy (oai.cpp, key vetting) as lists, so a test can cover every key. */
@@ -352,7 +379,8 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
  * nothing would be left on either side. */
 int64_t chat_history_end(const ITokenizer& tok, const std::string& rendered,
                          const std::string& generation_prompt, const std::vector<int32_t>& tokens,
-                         int64_t lead);
+                         int64_t lead,
+                         const std::vector<std::pair<size_t, size_t>>* input_spans = nullptr);
 /* `native` is llama-server's /completion: `return_tokens`, and a prompt array of strings and
  * token ids mixed as one prompt, as llama-server reads it. */
 int parse_completion_request(const std::string& body, const OaiDeps& d, const OaiLimits& lim,
@@ -369,11 +397,17 @@ int precheck_request(const std::string& body, Endpoint ep, bool native, ApiError
 /* A media part's bytes out of a data: URL; any other URL is refused, never fetched. */
 int decode_media_url(const std::string& url, const std::string& field,
                      std::vector<uint8_t>* out, ApiError* err);
+/* Decode a base64 string or a base64-encoded data: URL into `out`. When `require_data_url` is
+ * true, non-data: inputs are refused (SSRF guard for URL fields). */
+int decode_base64_or_data_url(const std::string& s, const std::string& field,
+                              std::vector<uint8_t>* out, ApiError* err,
+                              bool require_data_url = false);
 /* Tokenise a prompt holding one RAD_MEDIA_MARKER per media part, replacing each marker with its
  * part's processed token run; `media` is consumed in order. */
 int tokenize_with_media(const std::string& rendered, const OaiDeps& d,
                         std::vector<std::pair<MediaKind, std::vector<uint8_t>>>& media,
-                        const MediaOpts& opts, PromptInput* out, ApiError* err);
+                        const MediaOpts& opts, PromptInput* out, ApiError* err,
+                        const std::vector<std::pair<size_t, size_t>>* input_spans = nullptr);
 /* Startup policy for a model-owned embedding formatter: never silently ignore an override. */
 int check_embedding_template(const IEmbedder* embed, bool overridden, std::string* why);
 /* Embeddings: fills `out->prompts` with one entry per input. */
@@ -382,6 +416,18 @@ int parse_embeddings_request(const std::string& body, const OaiDeps& d, const Oa
 bool is_reranker(const IEmbedder* embed);
 int parse_rerank_request(const std::string& body, const OaiDeps& d, const OaiLimits& lim,
                          OaiRequest* out, ApiError* err);
+/* A sequence classifier: an embedder whose config is a *ForSequenceClassification, not a
+ * reranker, with one id2label entry for each value of its pooled row (one logit a label). */
+bool is_classifier(const IEmbedder* embed);
+/* vLLM's /classify: `input` a string, a list of strings, a list of token ids or a list of them, one
+ * prompt each (ids taken as given), none longer than the model's max_position_embeddings (or
+ * max-model-len) and none truncated. */
+int parse_classify_request(const std::string& body, const OaiDeps& d, const OaiLimits& lim,
+                           OaiRequest* out, ApiError* err);
+/* The probabilities a classifier's logits stand for, as transformers' loss reads them:
+ * sigmoid a label for problem_type multi_label_classification (and a single label), none for
+ * regression, softmax otherwise. In place; `use_activation` false leaves the logits. */
+void classify_probs(const IEmbedder* embed, bool use_activation, std::vector<float>* v);
 
 /* ================================================================== responses */
 
@@ -474,6 +520,10 @@ std::string embeddings_body(const OaiRequest& r, const std::vector<std::vector<f
                             const UsageOut& u);
 std::string rerank_body(const OaiRequest& r, const std::vector<std::vector<float>>& scores,
                         const UsageOut& u);
+/* vLLM's ClassificationResponse: per input its index, the id2label name of its largest value,
+ * every value in id2label's order, and the label count. */
+std::string classify_body(const OaiRequest& r, const IEmbedder* embed,
+                          const std::vector<std::vector<float>>& probs, const UsageOut& u);
 /* One model entry: what /v1/models lists and /v1/models/:id returns. */
 struct ModelCard {
     std::string id;
@@ -620,6 +670,7 @@ public:
     std::string first_chunk() override;
     std::string started() override;
     std::string final_chunk(Finish f, const TimingsOut& t, const UsageOut& u) override;
+    std::string error_chunk(const ApiError& e, const TimingsOut& t, const UsageOut& u) override;
 
     /* llama.cpp's `timings_per_token`: the timings the next chunks carry beside `choices`, as the
      * final chunk does. Invalid timings carry nothing. */
@@ -759,6 +810,20 @@ int64_t     unix_now();
 /* `s` with every occurrence of `from` replaced by `to`; text a replacement brings in is not
  * scanned again. */
 std::string replace_all(std::string s, const std::string& from, const std::string& to);
+
+/* Reject any key of `b` not in `allowed`, populating `*err` with a 400 naming `route`. */
+inline bool vet_known_fields(const json& b, std::initializer_list<const char*> allowed,
+                             const std::string& route, ApiError* err) {
+    for (auto it = b.begin(); it != b.end(); ++it) {
+        bool known = false;
+        for (const char* k : allowed) known = known || it.key() == k;
+        if (!known) {
+            *err = err_bad(it.key(), "'" + it.key() + "' is not a field of " + route);
+            return false;
+        }
+    }
+    return true;
+}
 
 }  /* namespace server */
 }  /* namespace rad */

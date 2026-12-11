@@ -1,9 +1,10 @@
-# libhalo serves the gfx11 family (RDNA 3 and 3.5), declared here and nowhere else, with the same
-# target rule as libr3d. Its kernels rely on wave32 and the gfx11 WMMA fragment layouts, which every
-# gfx11 part shares (the wave32 A/B fragment is the whole 16-wide k run; see halo_wmma.h); built for
-# other generations they would compute garbage. Validated on gfx1151 (Strix Halo), gfx1100 (Navi 31)
-# and, by community report, gfx1152; gfx1101/1102/1103 are expected to work but are untested.
-# RAD_GPU_TARGETS must name the card (or gfx11-generic): a code object is picked by exact target.
+# libhalo serves RDNA 3.5 (gfx115x: Strix Halo gfx1151 and, by community report, gfx1152), declared
+# here and nowhere else. RDNA 3 (gfx110x) is libr3d's; libr3d also compiles for ^gfx11 as fallback
+# behind libhalo on gfx115x (selected in plugin load order; see root CMakeLists.txt).
+# The kernels rely on wave32 and the gfx11 WMMA fragment layouts (the wave32 A/B fragment is the whole
+# 16-wide k run; see halo_wmma.h); built for other generations they would compute garbage.
+# RAD_GPU_TARGETS must name the card: a code object is picked by exact target, and gfx11-generic
+# (libr3d's) does not build libhalo.
 #
 # A build targeting other cards skips libhalo. The engine then has no device kernel library for that
 # card and refuses ops only a reference library implements, unless
@@ -15,8 +16,7 @@
 # the tree); see cmake/RadAddPlugin.cmake.
 #
 # Declaration (schemas, rows, layouts) is shared with libr4d by design -- see libhalo/README.md.
-# Kernel units land family by family in HALO_UNITS; until one does, halo_stubs.cpp answers its rows
-# with RAD_E_UNSUPPORTED so the library loads and the gap is reported by name.
+# Kernel units live in HALO_UNITS; every row in halo_rows.cpp is backed by a strong definition.
 if(NOT COMMAND rad_add_plugin)
   cmake_minimum_required(VERSION 3.21)
   project(libhalo LANGUAGES CXX HIP)
@@ -24,17 +24,16 @@ if(NOT COMMAND rad_add_plugin)
   rad_plugin_defaults()
 endif()
 
-rad_plugin_gpu_targets(HALO_GPU_TARGETS "^gfx11")
+rad_plugin_gpu_targets(HALO_GPU_TARGETS "^gfx115")
 if(NOT HALO_GPU_TARGETS)
   message(STATUS
-    "libhalo: gfx11 (RDNA 3 / 3.5) only, and this build targets ${RAD_GPU_TARGETS} -- not built")
+    "libhalo: RDNA 3.5 (gfx115x) only, and this build targets ${RAD_GPU_TARGETS} -- not built")
   return()
 endif()
 
-# HALO_UNITS is generated: libhalo/gen_stubs.py writes the list below from the halo_*.hip files
-# present (each "unit|extra flags", mirroring libr4d's R4D_UNITS), so add a unit by adding its
-# .hip, not by editing the list. Every unit compiles -ffp-contract=off (rad_hipify): the
-# quantised all-reduce requires it, for the reason libr4d/CMakeLists.txt gives.
+# Kernel units (each "unit|extra flags", mirroring libr4d's R4D_UNITS). Every unit compiles
+# -ffp-contract=off (rad_hipify): the quantised all-reduce requires it, for the reason
+# libr4d/CMakeLists.txt gives.
 set(HALO_UNITS
   "halo_ar_entry|"
   "halo_ar_gather_2rank|"
@@ -46,7 +45,6 @@ set(HALO_UNITS
   "halo_ar_twoshot_Nrank_exact|"
   "halo_ar_twoshot_Nrank_ti8|"
   "halo_attn_dense_bf16|"
-  "halo_attn_dense_f32|"
   "halo_attn_gen|"
   "halo_attn_paged_gqa8|"
   "halo_attn_paged_h128_gqa1|"
@@ -55,39 +53,27 @@ set(HALO_UNITS
   "halo_attn_paged_h128_gqa2w|"
   "halo_attn_paged_h128_gqa4|"
   "halo_attn_paged_h128_gqa7|"
+  "halo_attn_paged_h128_gqa8w|"
   "halo_attn_paged_h256_gqa12|"
   "halo_attn_paged_h256_gqa2|"
   "halo_attn_paged_h256_gqa4|"
   "halo_attn_paged_h256_gqa6|"
   "halo_attn_paged_h256_gqa6_bs4|"
+  "halo_attn_paged_h256_gqa8_bs4|"
   "halo_attn_paged_window|"
   "halo_attn_rel|"
-  "halo_attn_res|"
   "halo_attn_vit_h72_bf16|"
   "halo_audio|"
   "halo_conv2d_nhwc|"
   "halo_conv_t1d|"
-  "halo_dequant_w4_bf16|"
-  "halo_dflash_conv_t2_g16_bf16|"
-  "halo_dflash_markov_bf16|"
-  "halo_dflash_select_bf16|"
-  "halo_dflash_tree_bf16|"
   "halo_dsa|"
-  "halo_encoder_bf16|"
-  "halo_expert_scale_bf16|"
   "halo_fused_quant_fp8|"
-  "halo_gated_had_quant_i8|"
   "halo_gdn_chunk_scan|"
-  "halo_gdn_conv_w4_h128_bf16|"
-  "halo_gdn_gated_norm_had_quant_i8|"
-  "halo_gdn_gated_rmsnorm_h128_bf16|"
   "halo_gdn_kkt_solve|"
   "halo_gdn_recurrent_update_k128_v128_bf16_fp32state|"
-  "halo_gelu_mul_quant_i8|"
   "halo_gemm_bf16_nt_m16|"
   "halo_gemm_bf16_nt_m64|"
   "halo_gemm_bf16_nt_tiled|"
-  "halo_gemm_f32_nt_bias|"
   "halo_gemm_fp8_f32scale|"
   "halo_gemm_fp8a16_m1|"
   "halo_gemm_fp8a8|"
@@ -98,35 +84,17 @@ set(HALO_UNITS
   "halo_gemm_mxfp4a8_nt_m64|"
   "halo_gemm_mxfp4a8_tiled|"
   "halo_gemm_nt_bias|"
-  "halo_gemm_nt_f32|"
-  "halo_gemm_w2a8_nt|"
-  "halo_gemm_w4a16_nt_m64|"
-  "halo_gemm_w4a8_nt_m64|"
-  "halo_gemm_w4a8_tiled|"
-  "halo_gemm_w5a16_nt_m64|"
-  "halo_gemm_w8a16_nt_m64|"
-  "halo_gemm_w8a8_nt_m64|"
-  "halo_gemm_w8a8_tiled|"
+  "halo_gemm_wa16_nt_m64|"
+  "halo_gemm_wa8_nt_m64|"
+  "halo_gemm_wa8_tiled|"
   "halo_gemm_wpa8i8_tiled|"
-  "halo_gen|"
   "halo_givens_dense|"
   "halo_givens_rotate|"
-  "halo_glm|"
-  "halo_gram_accum_fp8|"
-  "halo_had_quant_act_i8|"
   "halo_hc_bf16|"
   "halo_hc_read|"
-  "halo_iqr_embed|"
-  "halo_kda|"
-  "halo_kv_len_trim|"
-  "halo_kv_resolve|"
-  "halo_l2_clip_bf16|"
-  "halo_lili|"
   "halo_logits_gemm|"
   "halo_logits_vocab|"
   "halo_lora_bf16|"
-  "halo_ltx|"
-  "halo_mhc|"
   "halo_mla|"
   "halo_model_bf16|"
   "halo_moe|"
@@ -137,40 +105,16 @@ set(HALO_UNITS
   "halo_moe_mxfp4|"
   "halo_mtp_enter|"
   "halo_nemotron_bf16|"
-  "halo_ngram_ids|"
-  "halo_norm_join_bf16|"
   "halo_p2p_copy2d|"
-  "halo_pair_argmax_f32|"
-  "halo_ple_conv_bf16|"
-  "halo_ple_gate_bf16|"
   "halo_prefetch|"
   "halo_qk_norm_rope_gate|"
-  "halo_qkv_norm_rope|"
-  "halo_qsa_block_key_bf16|"
   "halo_qsa_score_bf16|"
-  "halo_qsa_select_bf16|"
-  "halo_qsa_tail_store_bf16|"
-  "halo_qsa_work_bf16|"
   "halo_quant_act_fp8|"
-  "halo_quant_act_i8|"
-  "halo_rmsnorm_had_quant_i8|"
   "halo_rmsnorm_quant_i8|"
   "halo_router_gemm_scatter|"
-  "halo_router_scatter|"
-  "halo_router_sigmoid_topk_f32|"
-  "halo_router_topk_bf16|"
-  "halo_rowtopk_bf16|"
   "halo_sam_attn_bf16|"
-  "halo_sample_chain_f32|"
-  "halo_sample_ngram_f32|"
-  "halo_sample_stages_f32|"
   "halo_scale_rows_bf16|"
-  "halo_situ|"
-  "halo_ssd|"
   "halo_upscaler|"
-  "halo_video|"
-  "halo_vit_muse|"
-  "halo_vit_norm_embed|"
   "halo_vsa|"
 )
 
@@ -198,13 +142,14 @@ endforeach()
 # host C++ that includes neither halo.h nor hip_runtime.h, so these tables compile and can be
 # inspected without ROCm.
 set(HALO_DECLARATION halo_rows.cpp halo_layout.cpp halo_fp8_layout.cpp halo_iqr_layout.cpp
-                     halo_shapes.cpp halo_fuse.cpp halo_stubs.cpp)
+                     halo_shapes.cpp halo_fuse.cpp)
 
 rad_add_plugin(libhalo kernels
   SOURCES     ${HALO_DECLARATION}
   HIP_SOURCES ${HALO_SRC}
   GPU_TARGETS ${HALO_GPU_TARGETS}
   INCLUDES    ${CMAKE_CURRENT_SOURCE_DIR})
+target_include_directories(libhalo PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../kernelcommon)
 
 # rad_plugin_info's build_target is this build's own target list, spelled as the device reports its
 # arch, because the loader warns when a plugin claims a card the running device is not
@@ -212,16 +157,24 @@ rad_add_plugin(libhalo kernels
 string(REPLACE ";" " " HALO_BUILD_TARGET "${HALO_GPU_TARGETS}")
 target_compile_definitions(libhalo PRIVATE HALO_BUILD_TARGET="${HALO_BUILD_TARGET}")
 
-# Catalogue dump: prints every row and, on a card, calls each launch with a minimal valid input, to
-# catch transcription errors in the constraint table. Derived from libr4d's r4d_selftest.cpp (row
-# names are shared, so its cases address libhalo's rows); it dlopens the plugin so an undefined
-# symbol in the .so is caught too.
-add_executable(halo_selftest ${CMAKE_CURRENT_SOURCE_DIR}/halo_selftest.cpp)
-# Links the HIP runtime to allocate the device buffers it feeds the kernels.
-target_link_libraries(halo_selftest PRIVATE radiance::abi ${CMAKE_DL_LIBS} ${RAD_HIP_RUNTIME})
-target_include_directories(halo_selftest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-set_target_properties(halo_selftest PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
-install(TARGETS halo_selftest RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+# Catalogue dump: r4d_selftest auto-detects libhalo (via argv[0] or plugin path / --halo).
+# Avoid compiling the 41k-LOC selftest TU twice when libr4d already built r4d_selftest.
+if(TARGET r4d_selftest)
+  add_custom_command(
+    OUTPUT ${CMAKE_BINARY_DIR}/bin/halo_selftest
+    COMMAND ${CMAKE_COMMAND} -E create_symlink r4d_selftest ${CMAKE_BINARY_DIR}/bin/halo_selftest
+    DEPENDS r4d_selftest
+    COMMENT "Linking halo_selftest -> r4d_selftest")
+  add_custom_target(halo_selftest ALL DEPENDS ${CMAKE_BINARY_DIR}/bin/halo_selftest)
+  install(PROGRAMS ${CMAKE_BINARY_DIR}/bin/halo_selftest DESTINATION ${CMAKE_INSTALL_BINDIR})
+elseif(EXISTS "${CMAKE_SOURCE_DIR}/libr4d/r4d_selftest.cpp")
+  add_executable(halo_selftest ${CMAKE_SOURCE_DIR}/libr4d/r4d_selftest.cpp)
+  # Links the HIP runtime to allocate the device buffers it feeds the kernels.
+  target_link_libraries(halo_selftest PRIVATE radiance::abi ${CMAKE_DL_LIBS} ${RAD_HIP_RUNTIME})
+  target_include_directories(halo_selftest PRIVATE ${CMAKE_SOURCE_DIR}/libr4d)
+  set_target_properties(halo_selftest PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+  install(TARGETS halo_selftest RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+endif()
 
 # Interface parity with libr4d (halo_parity.cpp): schemas, rows, constraints, tunables and the
 # concurrency/collective promises, compared table against table. Only a build that produces both

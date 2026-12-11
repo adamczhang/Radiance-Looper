@@ -15,14 +15,33 @@
 #include <hip/hip_runtime.h>
 
 #include "spechub.h"
+#include "../../libr4d/r4d_chain.h"
 #include "../../libr4d/r4d_emit.h"
 
 namespace {
 
-/* One thread a row: both ops are row-local and the M is the number of sampled positions. */
-__global__ void propose(RadMtpCoupleProposeCall c) {
+inline bool spechub_chain(const RadArgs* a) {
+    return a && rad_param_geti(a->p, a->n_p, "chain", 0) != 0;
+}
+
+/* One thread a row: both ops are row-local and the M is the number of sampled positions.
+ * P-15: separate pointer arguments (not by-value struct) so tape replay rebinding and
+ * chained AQL dispatch work cleanly. */
+template <class CH>
+__global__ __launch_bounds__(64) void propose(
+    int32_t* idx, const float* val, const int32_t* card, const uint32_t* draw, uint32_t* state,
+    int64_t M, int64_t vocab, int64_t ld_idx, int64_t ld_val, int64_t ld_draw, int64_t st_round,
+    int64_t st_row, int round, float q_temp, int32_t* tokens, int32_t* prev, int64_t ld_tok,
+    int64_t ld_prev) {
+    if (CH::on) r4d_chain_wait();
     const int64_t row = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (row < c.M) rad_mtp_couple_propose_row(c, row);
+    if (row < M) {
+        RadMtpCoupleProposeCall c{ idx, val, card, draw, state, M, vocab,
+                                   ld_idx, ld_val, ld_draw, st_round, st_row, round, q_temp,
+                                   tokens, prev, ld_tok, ld_prev };
+        rad_mtp_couple_propose_row(c, row);
+    }
+    if (CH::on) r4d_chain_done();
 }
 
 /* One workgroup a row, 128 threads. The weight and residual planes are in LDS: 16 KiB of FP64 at
@@ -97,7 +116,7 @@ struct LiveCands {
     }
 };
 
-/* --draft-verify block (abi/rad_mtp_block.h). The workgroup of a block's round-1 row decides the
+/* --draft-verify block (plugin/spechub/rad_mtp_block.h). The workgroup of a block's round-1 row decides the
  * whole block and writes the tokens of rows 0 .. tau; the block's other rows return. Every FP64 sum
  * over a candidate plane is the header's fixed lane tree (slot j to lane j % 128, ascending within
  * the lane, butterfly over each wave's 32 lanes, the four wave sums as ((0+1)+(2+3))): the
@@ -223,23 +242,22 @@ __device__ void block_verify(const RadMtpCoupleVerifyCall& c, int64_t row) {
  * carries the block row's big private planes, which is why it is a kernel of its own: inside
  * couple_verify it gave every launch of that kernel a 17.8 KB/lane scratch request (queue
  * OUT_OF_RESOURCES on the first sampled tree). */
-__global__ void couple_verify_wide(const int32_t* idx, const float* values, const uint32_t* params,
-                                   const uint32_t* state, int32_t* token, int64_t M, int64_t n_cand,
-                                   int64_t vocab, int64_t ld0, int64_t ld1, int64_t ld2, int64_t ld3,
-                                   int64_t ld4) {
+template <class CH>
+__global__ __launch_bounds__(1) void couple_verify_wide(
+    const int32_t* idx, const float* values, const uint32_t* params,
+    const uint32_t* state, int32_t* token, int64_t M, int64_t n_cand,
+    int64_t vocab, int64_t ld0, int64_t ld1, int64_t ld2, int64_t ld3,
+    int64_t ld4) {
+    if (CH::on) r4d_chain_wait();
     RadMtpCoupleVerifyCall c{ idx, values, params, state, token, M, n_cand, vocab,
                               { ld0, ld1, ld2, ld3, ld4 } };
     if (blockIdx.x < M && threadIdx.x == 0) rad_mtp_couple_verify_row<true>(c, blockIdx.x);
+    if (CH::on) r4d_chain_done();
 }
 
-__global__ void couple_verify(const int32_t* idx, const float* values, const uint32_t* params,
-                              const uint32_t* state, int32_t* token, int64_t M, int64_t n_cand,
-                              int64_t vocab, int64_t ld0, int64_t ld1, int64_t ld2, int64_t ld3,
-                              int64_t ld4) {
-    RadMtpCoupleVerifyCall c{ idx, values, params, state, token, M, n_cand, vocab,
-                              { ld0, ld1, ld2, ld3, ld4 } };
+__device__ void couple_verify_body(const RadMtpCoupleVerifyCall& c) {
     const int64_t row = blockIdx.x;
-    if (row >= M) return;
+    if (row >= c.M) return;
     /* n_cand <= kMaxCand here: the launch sends wider planes to couple_verify_wide. */
     /* `weight` is P's unnormalised FP64 mass per live candidate and `mass` its residual (P-Q)+,
      * both indexed by the candidate's place in `lj`. */
@@ -268,7 +286,7 @@ __global__ void couple_verify(const int32_t* idx, const float* values, const uin
 #endif
         return;
     }
-    /* A RheoSampling node (abi/rad_mtp_rrs.h): one thread runs the shared serial helper, which is
+    /* A RheoSampling node (plugin/spechub/rad_mtp_rrs.h): one thread runs the shared serial helper, which is
      * the host reference itself. Only a node with a RheoSampling scheme takes it. */
     if (s.scheme != 0) {
         if (threadIdx.x == 0) rad_mtp_couple_verify_row<false>(c, row);
@@ -278,7 +296,7 @@ __global__ void couple_verify(const int32_t* idx, const float* values, const uin
     if (!valid || top == -INFINITY) return;
     const int L = nl;
     for (int i = threadIdx.x; i < L; i += blockDim.x) weight[i] = ::exp((double)val[lj[i]] - top);
-    /* A tree node with several drafted children (abi/rad_mtp_rrs.h, recursive rejection sampling):
+    /* A tree node with several drafted children (plugin/spechub/rad_mtp_rrs.h, recursive rejection sampling):
      * the workgroup has compacted the live candidates and computed every weight and every
      * candidate's slot in the node's support; one lane then runs the host reference's own decision
      * (rad_mtp_rrs_decide_over) over those stored values, in the same order, so the token is the
@@ -376,6 +394,19 @@ __global__ void couple_verify(const int32_t* idx, const float* values, const uin
     c.token[row * c.ld[4]] = out;
 }
 
+template <class CH>
+__global__ __launch_bounds__(kThreads) void couple_verify(
+    const int32_t* idx, const float* values, const uint32_t* params,
+    const uint32_t* state, int32_t* token, int64_t M, int64_t n_cand,
+    int64_t vocab, int64_t ld0, int64_t ld1, int64_t ld2, int64_t ld3,
+    int64_t ld4) {
+    if (CH::on) r4d_chain_wait();
+    RadMtpCoupleVerifyCall c{ idx, values, params, state, token, M, n_cand, vocab,
+                              { ld0, ld1, ld2, ld3, ld4 } };
+    couple_verify_body(c);
+    if (CH::on) r4d_chain_done();
+}
+
 /* DFlash2's coupled walk: one workgroup a sequence. Per step the workgroup forms the
  * candidate-independent half `sa` of the edge, then thread (c, j) computes part j of candidate c's
  * edge (rad_dflash_edge_part, the host's serial fmaf chain over the same slice), and thread 0 adds
@@ -384,7 +415,7 @@ __global__ void couple_verify(const int32_t* idx, const float* values, const uin
  * rad_ref_dflash_couple bit for bit. */
 constexpr int kDfThreads = RAD_DFLASH_COUPLE_MAX_K * RAD_DFLASH_EDGE_PARTS;   /* 256 */
 
-__global__ __launch_bounds__(kDfThreads) void dflash_couple(
+__device__ void dflash_couple_body(
     const int32_t* cand, const float* unary, const uint16_t* hp, const int32_t* anchor,
     const uint16_t* pred, const uint16_t* succ, const int32_t* card, const uint32_t* draw,
     int32_t* tokens, uint32_t* state, int64_t steps, int64_t K, int64_t R, int64_t vocab,
@@ -539,6 +570,8 @@ __global__ __launch_bounds__(kDfThreads) void dflash_couple(
             s.count = 0;
             s.nkids = 0;   /* the walk's position is one draw: the chain's wire */
             s.scheme = 0;
+            s.blk = 0;
+            s.pad_ = 0;
             for (int i = 0; i < 8; ++i) { s.ids[i] = -1; s.q[i] = 0; }
             for (int i = 0; i < sn; ++i)
                 if (wq[i] > 0) { s.ids[s.count] = lid[i]; s.q[s.count++] = wq[i]; }
@@ -568,13 +601,29 @@ __global__ __launch_bounds__(kDfThreads) void dflash_couple(
     }
 }
 
+template <class CH>
+__global__ __launch_bounds__(kDfThreads) void dflash_couple(
+    const int32_t* cand, const float* unary, const uint16_t* hp, const int32_t* anchor,
+    const uint16_t* pred, const uint16_t* succ, const int32_t* card, const uint32_t* draw,
+    int32_t* tokens, uint32_t* state, int64_t steps, int64_t K, int64_t R, int64_t vocab,
+    int64_t astr, int64_t ld_cand, int64_t ld_unary, int64_t ld_hp, int64_t ld_draw,
+    int64_t ld_tok, int64_t st_round, int64_t st_row, float q_temp) {
+    if (CH::on) r4d_chain_wait();
+    dflash_couple_body(cand, unary, hp, anchor, pred, succ, card, draw, tokens, state, steps, K, R,
+                       vocab, astr, ld_cand, ld_unary, ld_hp, ld_draw, ld_tok, st_round, st_row,
+                       q_temp);
+    if (CH::on) r4d_chain_done();
+}
+
 }  /* namespace */
 
 int rad_mine_dflash_couple_launch(const RadArgs* a, RadStream stream) {
     RadDflashCoupleCall c{};
     const int rc = rad_dflash_couple_args(a, &c);
     if (rc != RAD_OK) return rc;
-    return R4D_EMIT(stream, dflash_couple, dim3((unsigned)c.M), dim3(kDfThreads), 0,
+    const bool ch = spechub_chain(a);
+    return R4D_EMIT(stream, (ch ? dflash_couple<r4dchain> : dflash_couple<R4dUnchained>),
+                    dim3((unsigned)c.M), dim3(kDfThreads), 0,
                     c.cand, c.unary, c.hp, c.anchor, c.pred, c.succ, c.card, c.draw, c.tokens,
                     c.state, c.steps, c.K, c.R, c.vocab, c.anchor_stride, c.ld_cand, c.ld_unary,
                     c.ld_hp, c.ld_draw, c.ld_tok, c.st_round, c.st_row, c.q_temp);
@@ -584,12 +633,17 @@ int rad_mine_mtp_couple_propose_launch(const RadArgs* a, RadStream stream) {
     RadMtpCoupleProposeCall c{};
     const int rc = rad_mtp_couple_propose_args(a, &c);
     if (rc != RAD_OK) return rc;
-    return R4D_EMIT(stream, propose, dim3((unsigned)((c.M + 63) / 64)), dim3(64), 0, c);
+    const bool ch = spechub_chain(a);
+    return R4D_EMIT(stream, (ch ? propose<r4dchain> : propose<R4dUnchained>),
+                    dim3((unsigned)((c.M + 63) / 64)), dim3(64), 0,
+                    c.idx, c.val, c.card, c.draw, c.state, c.M, c.vocab,
+                    c.ld_idx, c.ld_val, c.ld_draw, c.st_round, c.st_row, c.round, c.q_temp,
+                    c.tokens, c.prev, c.ld_tok, c.ld_prev);
 }
 
 /* ------------------------------------------------------------------ traversal verification
  *
- * abi/rad_mtp_traversal.h, one workgroup a row; only a request's root row (topo parent -1) does
+ * plugin/spechub/rad_mtp_traversal.h, one workgroup a row; only a request's root row (topo parent -1) does
  * work, and it decides the whole request. Its four waves each take every fourth row of the request
  * and need nothing from each other until the tree is complete:
  *
@@ -942,20 +996,23 @@ __device__ __forceinline__ void trav_request(const TravArgs& c, uint32_t row) {
 
 }  /* namespace */
 
+template <class CH>
 __global__ __launch_bounds__(kThreads) void trav_verify(
     const int32_t* idx, const float* values, const uint32_t* params, const uint32_t* state,
     int32_t* token, const int32_t* topo, uint32_t M, uint32_t n_cand, uint32_t vocab, uint32_t ld0,
     uint32_t ld1, uint32_t ld2, uint32_t ld3, uint32_t ld4, uint32_t ld_topo) {
+    if (CH::on) r4d_chain_wait();
     const uint32_t row = blockIdx.x;
-    if (row >= M) return;
-    if (topo[(uint64_t)row * ld_topo] >= 0) return;   /* not a request's root */
-    const TravArgs c{ idx, values, params, state, token, topo, M, n_cand, vocab, ld0, ld1, ld2, ld3, ld4, ld_topo };
+    if (row < M && topo[(uint64_t)row * ld_topo] < 0) {
+        const TravArgs c{ idx, values, params, state, token, topo, M, n_cand, vocab, ld0, ld1, ld2, ld3, ld4, ld_topo };
 #ifdef RAD_TRAV_REPEAT
-    /* microbenchmark build: the request is decided RAD_TRAV_REPEAT times back to back (idempotent) */
-    for (int rep = 0; rep < RAD_TRAV_REPEAT; ++rep) { trav_request(c, row); __syncthreads(); }
+        /* microbenchmark build: the request is decided RAD_TRAV_REPEAT times back to back (idempotent) */
+        for (int rep = 0; rep < RAD_TRAV_REPEAT; ++rep) { trav_request(c, row); __syncthreads(); }
 #else
-    trav_request(c, row);
+        trav_request(c, row);
 #endif
+    }
+    if (CH::on) r4d_chain_done();
 }
 
 int rad_mine_mtp_trav_verify_launch(const RadArgs* a, RadStream stream) {
@@ -966,7 +1023,9 @@ int rad_mine_mtp_trav_verify_launch(const RadArgs* a, RadStream stream) {
     for (int i = 0; i < 5; ++i)
         if (c.v.ld[i] < 0 || c.v.ld[i] > INT32_MAX) return RAD_E_UNSUPPORTED;
     if (c.ld_topo < 0 || c.ld_topo > INT32_MAX) return RAD_E_UNSUPPORTED;
-    return R4D_EMIT(stream, trav_verify, dim3((unsigned)c.v.M), dim3(kThreads), 0,
+    const bool ch = spechub_chain(a);
+    return R4D_EMIT(stream, (ch ? trav_verify<r4dchain> : trav_verify<R4dUnchained>),
+                    dim3((unsigned)c.v.M), dim3(kThreads), 0,
                     c.v.idx, c.v.val, c.v.params, c.v.state, c.v.token, c.topo, c.v.M, c.v.n_cand,
                     c.v.vocab, c.v.ld[0], c.v.ld[1], c.v.ld[2], c.v.ld[3], c.v.ld[4], c.ld_topo);
 }
@@ -975,13 +1034,16 @@ int rad_mine_mtp_couple_verify_launch(const RadArgs* a, RadStream stream) {
     RadMtpCoupleVerifyCall c{};
     const int rc = rad_mtp_couple_verify_args(a, &c);
     if (rc != RAD_OK) return rc;
+    const bool ch = spechub_chain(a);
     /* Separate pointer arguments let graph replay rebind each operand address independently: a
      * struct on the host would freeze the addresses it was built with. */
     if (c.n_cand > kMaxCand)
-        return R4D_EMIT(stream, couple_verify_wide, dim3((unsigned)c.M), dim3(1), 0,
+        return R4D_EMIT(stream, (ch ? couple_verify_wide<r4dchain> : couple_verify_wide<R4dUnchained>),
+                        dim3((unsigned)c.M), dim3(1), 0,
                         c.idx, c.val, c.params, c.state, c.token, c.M, c.n_cand, c.vocab,
                         c.ld[0], c.ld[1], c.ld[2], c.ld[3], c.ld[4]);
-    return R4D_EMIT(stream, couple_verify, dim3((unsigned)c.M), dim3(kThreads), 0,
+    return R4D_EMIT(stream, (ch ? couple_verify<r4dchain> : couple_verify<R4dUnchained>),
+                    dim3((unsigned)c.M), dim3(kThreads), 0,
                     c.idx, c.val, c.params, c.state, c.token, c.M, c.n_cand, c.vocab,
                     c.ld[0], c.ld[1], c.ld[2], c.ld[3], c.ld[4]);
 }

@@ -18,7 +18,7 @@
 #include "gen/audio.h"
 #include "gen/gen.h"
 #include "mm/processor.h"
-#include "server/adapters.h"
+#include "server/bridges.h"
 #include "server/http.h"
 #include "server/json_partial.h"
 #include "server/oai.h"
@@ -33,6 +33,8 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -58,7 +60,7 @@ struct FakeDetok : IDetokenizer {
 };
 
 struct FakeTokenizer : ITokenizer {
-    mutable bool last_parse_special = false;
+    mutable std::atomic<bool> last_parse_special{false};
     /* A vocabulary with llama's three fill-in-the-middle markers as special tokens, for /infill.
      * With `repo` also the repository-level pair, `<REPO>` and `<filename>`. */
     bool fim = false;
@@ -1186,3 +1188,61 @@ inline std::vector<json> sse_events(const std::string& body) {
     }
     return out;
 }
+
+/* In-process mock WebSocket connection for server_test and speech_stream_test. */
+struct FakeWsConn : WsConn {
+    std::mutex m;
+    std::condition_variable cv;
+    std::deque<std::pair<std::string, bool>> in;
+    bool hung_up    = false;
+    bool closed     = false;
+    int  close_code = 0;
+    bool hold       = false;
+    int  held       = 0;
+    std::vector<std::string>                 out;        /* text frames (server_test) */
+    std::vector<std::pair<std::string, bool>> out_frames; /* (payload, binary) */
+
+    bool read(std::string* msg, bool* binary) override {
+        std::unique_lock<std::mutex> lk(m);
+        cv.wait(lk, [&] { return !in.empty() || hung_up || closed; });
+        if (in.empty()) return false;
+        *msg    = std::move(in.front().first);
+        *binary = in.front().second;
+        in.pop_front();
+        return true;
+    }
+    bool put_frame(const std::string& t, bool binary) {
+        std::unique_lock<std::mutex> lk(m);
+        ++held;
+        cv.notify_all();
+        cv.wait(lk, [&] { return !hold || closed; });
+        --held;
+        if (!binary) out.push_back(t);
+        out_frames.emplace_back(t, binary);
+        cv.notify_all();
+        return !closed;
+    }
+    bool send(const std::string& t) override { return put_frame(t, false); }
+    bool send_binary(const std::string& b) override { return put_frame(b, true); }
+    void close(int code, const std::string&) override {
+        std::lock_guard<std::mutex> lk(m);
+        closed = true;
+        close_code = code;
+        cv.notify_all();
+    }
+    void client(const json& j) {
+        std::lock_guard<std::mutex> lk(m);
+        in.emplace_back(j.dump(), false);
+        cv.notify_all();
+    }
+    void client_binary(std::string bytes) {
+        std::lock_guard<std::mutex> lk(m);
+        in.emplace_back(std::move(bytes), true);
+        cv.notify_all();
+    }
+    void hangup() {
+        std::lock_guard<std::mutex> lk(m);
+        hung_up = true;
+        cv.notify_all();
+    }
+};

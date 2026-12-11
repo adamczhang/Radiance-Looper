@@ -115,20 +115,32 @@ int r3d_rad_moe_gather(const RadArgs* a, RadStream s)
     if (ew->dtype != RAD_BF16 && ew->dtype != RAD_F32) return R3D_NO(RAD_E_DTYPE);
     if (sorted->dtype != RAD_I32) return R3D_NO(RAD_E_DTYPE);
 
-    const long long M = r3d_geti_or(a, "M", 0), n = r3d_geti_or(a, "n", 0),
+    const long long M_band = r3d_geti_or(a, "M", 0), n = r3d_geti_or(a, "n", 0),
                     top_k = r3d_geti_or(a, "top_k", 0);
-    if (M <= 0 || n <= 0 || top_k <= 0) return R3D_NO(RAD_E_SHAPE);
+    if (n <= 0 || top_k <= 0) return R3D_NO(RAD_E_SHAPE);
     if (top_k > kGatherSlots) return R3D_NO(RAD_E_SHAPE);   // the LDS-cached form only
 
-    // Row pitches are the tensors' own strides: a view's rows can be wider than its shape.
-    const uint32_t ye_ld = (uint32_t)ye->stride[0];
-    const uint32_t ew_ld = (uint32_t)ew->stride[0];
-    const uint32_t y_ld = (uint32_t)y->stride[0];
+    /* M is the runtime row count of y; the "M" parameter is only the declared band upper bound. */
+    long long M = 0;
+    const long long y_ld_ll = r3d_rows_pitch(y, n, &M);
+    if (y_ld_ll < n || M <= 0) return R3D_NO(RAD_E_STRIDE);
+    if (M_band > 0 && M > M_band) return R3D_NO(RAD_E_SHAPE);
+    long long Te = 0;
+    const long long ye_ld_ll = r3d_rows_pitch(ye, n, &Te);
+    if (ye_ld_ll < n) return R3D_NO(RAD_E_STRIDE);
+    long long Mw = 0;
+    const long long ew_ld_ll = r3d_rows_pitch(ew, top_k, &Mw);
+    if (ew_ld_ll < top_k || Mw < M) return R3D_NO(RAD_E_STRIDE);
+    if (!r3d_contig(sorted)) return R3D_NO(RAD_E_STRIDE);
+
+    const uint32_t ye_ld = (uint32_t)ye_ld_ll;
+    const uint32_t ew_ld = (uint32_t)ew_ld_ll;
+    const uint32_t y_ld = (uint32_t)y_ld_ll;
     const uint32_t T = (uint32_t)r3d_numel(sorted);
     /* M is the batch capacity, not the token count: the engine pads the batch, and the slot
      * table covers only the tokens present, so it may be shorter than M * top_k (the kernel
      * zeroes the padding rows). It may never be longer. */
-    if (T > (uint64_t)M * top_k) return R3D_NO(RAD_E_SHAPE);
+    if (T > (uint64_t)M * top_k || (long long)T > Te) return R3D_NO(RAD_E_SHAPE);
 
     // The optional shared arm (operands 3 and 4, present together).
     const RadTensor* sh = r3d_opt(a, 3), *sg = r3d_opt(a, 4);
@@ -156,57 +168,7 @@ int r3d_rad_moe_gather(const RadArgs* a, RadStream s)
                     (const uint16_t*)r3d_p(ye), r3d_p(ew), (const int32_t*)r3d_p(sorted),
                     (uint16_t*)r3d_wp(y), (uint32_t)M, (uint32_t)n, (uint32_t)top_k, ye_ld, ew_ld,
                     y_ld, (const int32_t*)r3d_p(sorted), T, shp, sgp, sh_ld, sg_ld, sig);
-    return (int)hipGetLastError();
-}
-
-int r3d_rad_moe_gather_inv(const RadArgs* a, RadStream s)
-{
-    if (!a || a->n_t < 3) return R3D_NO(RAD_E_INVAL);
-    const RadTensor* ye = r3d_opt(a, 0), *ew = r3d_opt(a, 1), *inv = r3d_opt(a, 2),
-                    *y = r3d_opt(a, 5);
-    if (!r3d_p(ye) || !r3d_p(ew) || !r3d_p(inv) || !r3d_wp(y)) return R3D_NO(RAD_E_INVAL);
-    if (ye->dtype != RAD_BF16 || y->dtype != RAD_BF16) return R3D_NO(RAD_E_DTYPE);
-    if (ew->dtype != RAD_BF16 && ew->dtype != RAD_F32) return R3D_NO(RAD_E_DTYPE);
-    if (inv->dtype != RAD_I32) return R3D_NO(RAD_E_DTYPE);
-
-    const long long M = r3d_geti_or(a, "M", 0), n = r3d_geti_or(a, "n", 0),
-                    top_k = r3d_geti_or(a, "top_k", 0);
-    if (M <= 0 || n <= 0 || top_k <= 0) return R3D_NO(RAD_E_SHAPE);
-    if (top_k > kGatherSlots) return R3D_NO(RAD_E_SHAPE);   // the LDS-cached form only
-
-    // Row pitches are the tensors' own strides: a view's rows can be wider than its shape.
-    const uint32_t ye_ld = (uint32_t)ye->stride[0];
-    const uint32_t ew_ld = (uint32_t)ew->stride[0];
-    const uint32_t y_ld = (uint32_t)y->stride[0];
-    const uint32_t T = (uint32_t)r3d_numel(inv);
-    if (T < M * top_k) return R3D_NO(RAD_E_SHAPE);
-
-    const RadTensor* sh = r3d_opt(a, 3), *sg = r3d_opt(a, 4);
-    const uint16_t* shp = sh ? (const uint16_t*)r3d_p(sh) : nullptr;
-    const uint16_t* sgp = sg ? (const uint16_t*)r3d_p(sg) : nullptr;
-    if (sh && !sg) return R3D_NO(RAD_E_INVAL);
-    // The gate is one value a token ([M] or [M, 1]): its pitch is stride[0], not a shape.
-    const uint32_t sh_ld = sh ? (uint32_t)sh->stride[0] : 0;
-    const uint32_t sg_ld = sg ? (uint32_t)sg->stride[0] : 1;
-    int sig = 0;
-    if (const char* act = r3d_gets(a, "act")) {
-        if (std::string(act) == "sigmoid") sig = 1;
-        else if (std::string(act) != "none") return R3D_NO(RAD_E_INVAL);
-    }
-
-    const bool f32w = (ew->dtype == RAD_F32);
-    dim3 grid((unsigned)M, (unsigned)((n + kGatherThr - 1) / kGatherThr)), blk(kGatherThr);
-    if (f32w)
-        R3D_KLAUNCH(gather_kernel<Gk::f32_inv>, grid, blk, (hipStream_t)s,
-                    (const uint16_t*)r3d_p(ye), r3d_p(ew), (const int32_t*)r3d_p(inv),
-                    (uint16_t*)r3d_wp(y), (uint32_t)M, (uint32_t)n, (uint32_t)top_k, ye_ld, ew_ld,
-                    y_ld, (const int32_t*)nullptr, T, shp, sgp, sh_ld, sg_ld, sig);
-    else
-        R3D_KLAUNCH(gather_kernel<Gk::bf16_inv>, grid, blk, (hipStream_t)s,
-                    (const uint16_t*)r3d_p(ye), r3d_p(ew), (const int32_t*)r3d_p(inv),
-                    (uint16_t*)r3d_wp(y), (uint32_t)M, (uint32_t)n, (uint32_t)top_k, ye_ld, ew_ld,
-                    y_ld, (const int32_t*)nullptr, T, shp, sgp, sh_ld, sg_ld, sig);
-    return (int)hipGetLastError();
+    return hipGetLastError() == hipSuccess ? RAD_OK : R3D_NO(RAD_E_DEVICE);
 }
 
 }  // extern "C"

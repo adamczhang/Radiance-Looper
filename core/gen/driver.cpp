@@ -11,8 +11,6 @@ namespace gen {
 
 namespace {
 
-constexpr int64_t kAlign = 256;
-
 /* Upper bound on a reference picture's latent tokens: its area plus slack for rounding its sides
  * to the size multiple. */
 int64_t ref_tokens_max(const RadGeneratorDecl& d) {
@@ -21,7 +19,7 @@ int64_t ref_tokens_max(const RadGeneratorDecl& d) {
 }
 
 struct Sizes {
-    int64_t T = 0, S = 0, EP = 0, PD = 0, R = 0, P = 0, PX = 0, NT = 0, NB = 0, AX = 0;
+    int64_t T = 0, S = 0, L = 0, EP = 0, PD = 0, R = 0, P = 0, PX = 0, NT = 0, NB = 0, AX = 0;
     bool    joint = false;
 };
 
@@ -30,6 +28,7 @@ Sizes sizes_of(const Program& prog, int64_t block_size) {
     Sizes z;
     z.T  = prog.ctx.max_tok;
     z.S  = prog.ctx.max_seqs;
+    z.L  = std::max<int64_t>(d.max_lanes, 1);
     z.EP = prog.encoder.modalities ? prog.ctx.max_enc_patches : 0;
     z.PD = prog.encoder.modalities ? prog.encoder.patch_dim : 0;
     z.R  = d.max_refs;
@@ -47,62 +46,63 @@ Sizes sizes_of(const Program& prog, int64_t block_size) {
 
 /* Region offsets and sizes, in order, and the total. Shared by the allocation and the VRAM budget
  * so the two always agree. */
-int64_t carve(const Sizes& z, int64_t pixel_ch, int64_t (*bytes)[2], int n) {
+int64_t carve_image(const Sizes& z, int64_t pixel_ch, int64_t (*bytes)[2], int n) {
     const int64_t I = 4, H = 2;
     const int64_t rope_rows = std::max(z.P, z.T);
     const int64_t J = z.joint ? 1 : 0;   /* the joint layout's regions, empty otherwise */
-    const int64_t want[][2] = {
-        { 0, z.T * I },                 /* R_TOK */
-        { 0, z.T * I },                 /* R_POS */
-        { 0, 3 * z.T * I },             /* R_ROPE */
-        { 0, (z.S + 1) * I },           /* R_CU */
-        { 0, z.T * I },                 /* R_MMROW */
-        { 0, z.EP * z.PD * H },         /* R_ENCPIX */
-        { 0, 4 * z.EP * I },            /* R_ENCCRD */
-        { 0, (z.R + 2) * I },           /* R_ENCCU */
-        { 0, rope_rows * I },           /* R_SRC: a COND's rows, or a joint DENOISE's */
-        { 0, 3 * rope_rows * I },       /* R_GROPE */
-        { 0, (12 * z.R + 24) * I },     /* R_SEG: offsets; per segment a {0, length} pair and a start; per picture a {0, tokens} pair */
-        { 0, z.P * I },                 /* R_SLOT */
-        { 0, z.PX * pixel_ch * H },     /* R_PX */
-        { 0, z.NT * 4 },                /* R_MASK */
-        { 0, z.S * 4 },                 /* R_SIG */
-        { 0, z.S * 4 },                 /* R_SIGN */
-        { 0, z.S * 4 },                 /* R_CFG */
-        { 0, z.S * I },                 /* R_PAIR */
-        { 0, z.S * I },                 /* R_LANE */
-        { 0, z.S * I },                 /* R_FLAGS */
-        { 0, 2 * z.S * 4 },             /* R_SEED */
-        { 0, z.S * z.NB * I },          /* R_BT */
-        { 0, z.S * I },                 /* R_USED */
-        { 0, J * 4 * rope_rows * 4 },   /* R_ROPEF */
-        { 0, J * (z.S + 1) * I },       /* R_ICU */
-        { 0, J * z.T * I },             /* R_IROWS */
-        { 0, J * (3 * z.S + 1) * I },   /* R_MCU */
-        { 0, J * 2 * I },               /* R_VCU */
-        { 0, J * z.T * I },             /* R_MROWS */
-        { 0, J * z.T * I },             /* R_MSRC */
-        { 0, J * 3 * (z.S + 1) * I },   /* R_MCCU */
-        { 0, J * 4 * z.T * 4 },         /* R_MROPE */
-        { 0, (z.AX ? z.AX + 2 : 0) * I },  /* R_AUX: a COND's {0, n} and second-tokenizer ids */
-        { 0, z.S * 4 },                 /* R_SIGP */
-        { 0, z.S * 4 },                 /* R_TSTEP */
-        { 0, z.S * I },                 /* R_SAMP */
-        { 0, z.S * I },                 /* R_STEPI */
-        { 0, 2 * z.S * 4 },             /* R_SIZE */
-        { 0, J * z.S * 4 },             /* R_REF_BIAS */
-        { 0, J * 3 * z.S * 4 },         /* R_MODE_SIGMA */
+    const int64_t want[] = {
+        z.T * I,                 /* R_TOK */
+        z.T * I,                 /* R_POS */
+        3 * z.T * I,             /* R_ROPE */
+        (z.S + 1) * I,           /* R_CU */
+        z.T * I,                 /* R_MMROW */
+        z.EP * z.PD * H,         /* R_ENCPIX */
+        4 * z.EP * I,            /* R_ENCCRD */
+        (z.R + 2) * I,           /* R_ENCCU */
+        rope_rows * I,           /* R_SRC: a COND's rows, or a joint DENOISE's */
+        3 * rope_rows * I,       /* R_GROPE */
+        (12 * z.R + 24) * I,     /* R_SEG: offsets; per segment a {0, length} pair and a start; per picture a {0, tokens} pair */
+        z.P * I,                 /* R_SLOT */
+        z.PX * pixel_ch * H,     /* R_PX */
+        z.NT * 4,                /* R_MASK */
+        z.S * 4,                 /* R_SIG */
+        z.S * 4,                 /* R_SIGN */
+        z.S * 4,                 /* R_CFG */
+        z.S * I,                 /* R_PAIR */
+        std::max(z.S, z.L) * I,  /* R_LANE */
+        z.S * I,                 /* R_FLAGS */
+        2 * z.S * 4,             /* R_SEED */
+        z.S * z.NB * I,          /* R_BT */
+        z.S * I,                 /* R_USED */
+        J * 4 * rope_rows * 4,   /* R_ROPEF */
+        J * (z.S + 1) * I,       /* R_ICU */
+        J * z.T * I,             /* R_IROWS */
+        J * (3 * z.S + 1) * I,   /* R_MCU */
+        J * 2 * I,               /* R_VCU */
+        J * z.T * I,             /* R_MROWS */
+        J * z.T * I,             /* R_MSRC */
+        J * 3 * (z.S + 1) * I,   /* R_MCCU */
+        J * 4 * z.T * 4,         /* R_MROPE */
+        (z.AX ? z.AX + 2 : 0) * I,  /* R_AUX: a COND's {0, n} and second-tokenizer ids */
+        z.S * 4,                 /* R_SIGP */
+        z.S * 4,                 /* R_TSTEP */
+        z.S * I,                 /* R_SAMP */
+        z.S * I,                 /* R_STEPI */
+        2 * z.S * 4,             /* R_SIZE */
+        J * z.S * 4,             /* R_REF_BIAS */
+        J * 3 * z.S * 4,         /* R_MODE_SIGMA */
     };
-    int64_t off = 0;
-    for (int r = 0; r < n; ++r) {
-        bytes[r][0] = off;
-        bytes[r][1] = want[r][1];
-        off = align_up(off + want[r][1], kAlign);
-    }
-    return off;
+    return carve_regions(want, bytes, n);
 }
 
 }  /* namespace */
+
+int64_t refs_within(const RadGeneratorDecl& d, int64_t max_ctx) {
+    if (d.layout == RAD_GEN_LAYOUT_JOINT_STEP) return d.max_refs;
+    const bool guided = d.cfg_original ? d.default_cfg > 0 : d.default_cfg > 1;
+    const int64_t rows = 2 * max_ctx / (guided ? 2 : 1) - 1024;
+    return std::clamp<int64_t>(rows / ref_tokens_max(d), 0, d.max_refs);
+}
 
 int64_t Driver::device_bytes(const Program& prog) {
     if (!prog.is_generator()) return 0;
@@ -110,7 +110,7 @@ int64_t Driver::device_bytes(const Program& prog) {
     if (!joint && prog.kv_groups.size() < 2) return 0;
     const Sizes z = sizes_of(prog, joint ? 0 : prog.kv_groups[1].block_size);
     int64_t b[R_N][2];
-    return carve(z, prog.generator.pixel_channels, b, R_N);
+    return carve_image(z, prog.generator.pixel_channels, b, R_N);
 }
 
 int Driver::init(const Program& prog, IKVManager* kv, const std::vector<RankIO>& ranks) {
@@ -120,13 +120,14 @@ int Driver::init(const Program& prog, IKVManager* kv, const std::vector<RankIO>&
     grounded_joint_ = joint() && !prog.gen_str.tmpl_image.empty();
     fixed_  = prog.gen_str.sigmas;
     kv_     = kv;
-    ranks_  = ranks;
     table_  = DiscreteTable{};
-    if (decl_.cond_opts & ~(uint32_t)(RAD_GEN_COND_REBALANCE | RAD_GEN_COND_REBALANCE_PRESET)) {
+    if (decl_.cond_opts & ~(uint32_t)(RAD_GEN_COND_REBALANCE | RAD_GEN_COND_INPAINT |
+                                      RAD_GEN_COND_REBALANCE_PRESET)) {
         RAD_ERR("image generator: '%s' declares conditioning options 0x%x, and this engine knows "
-                "only RAD_GEN_COND_REBALANCE (0x%x) and its preset (0x%x)",
+                "only RAD_GEN_COND_REBALANCE (0x%x), RAD_GEN_COND_INPAINT (0x%x) and the rebalance "
+                "preset (0x%x)",
                 decl_.name ? decl_.name : "", (unsigned)decl_.cond_opts, (unsigned)RAD_GEN_COND_REBALANCE,
-                (unsigned)RAD_GEN_COND_REBALANCE_PRESET);
+                (unsigned)RAD_GEN_COND_INPAINT, (unsigned)RAD_GEN_COND_REBALANCE_PRESET);
         return RAD_E_UNSUPPORTED;
     }
     if (discrete()) {
@@ -165,49 +166,24 @@ int Driver::init(const Program& prog, IKVManager* kv, const std::vector<RankIO>&
     max_px_    = z.PX;
     max_blocks_ = z.NB;
     int64_t b[R_N][2];
-    bytes_ = carve(z, decl_.pixel_channels, b, R_N);
-    for (int r = 0; r < R_N; ++r) { reg_[r].off = b[r][0]; reg_[r].bytes = b[r][1]; reg_[r].used = 0; }
-
-    host_ = static_cast<char*>(rad_dev_alloc(bytes_, RAD_MEM_HOST_PINNED));
+    const int64_t total = carve_image(z, decl_.pixel_channels, b, R_N);
+    RAD_TRY(init_staging(b, total, ranks, "image generator"));
     img_bytes_ = decl_.max_tokens * decl_.latent_scale * decl_.latent_scale * decl_.pixel_channels;
     img_host_ = rad_dev_alloc(img_bytes_, RAD_MEM_HOST_PINNED);
-    if (!host_ || !img_host_) {
-        RAD_ERR("image generator: no pinned host memory for the pass staging (%lld + %lld bytes)",
-                (long long)bytes_, (long long)img_bytes_);
+    if (!img_host_) {
+        RAD_ERR("image generator: no pinned host memory for the output image (%lld bytes)",
+                (long long)img_bytes_);
         return RAD_E_NOMEM;
     }
-    std::memset(host_, 0, (size_t)bytes_);
-    dev_.assign(ranks_.size(), nullptr);
-    for (size_t r = 0; r < ranks_.size(); ++r) {
-        RAD_TRY(rad_dev_set(ranks_[r].device));
-        dev_[r] = rad_dev_alloc(bytes_, RAD_MEM_DEVICE);
-        if (!dev_[r]) {
-            RAD_ERR("image generator: rank %zu has no room for the pass staging (%lld bytes)", r,
-                    (long long)bytes_);
-            return RAD_E_NOMEM;
-        }
-    }
-    if (!ranks_.empty()) RAD_TRY(rad_dev_set(ranks_[0].device));
-    out_.assign(ranks_.size(), RadBatch{});
     gout_.assign(ranks_.size(), RadGenBatch{});
     kout_.assign(ranks_.size(), RadKVGroupBatch{});
     lanes_.assign((size_t)decl_.max_lanes, Lane{});
-    free_lanes_.clear();
-    for (int64_t i = decl_.max_lanes - 1; i >= 0; --i) free_lanes_.push_back((int32_t)i);
+    init_lanes(decl_.max_lanes);
     return RAD_OK;
 }
 
-void Driver::fini() {
-    for (size_t r = 0; r < dev_.size(); ++r)
-        if (dev_[r]) {
-            if (r < ranks_.size()) rad_dev_set(ranks_[r].device);
-            rad_dev_free(dev_[r], RAD_MEM_DEVICE);
-        }
-    dev_.clear();
-    if (!ranks_.empty()) rad_dev_set(ranks_[0].device);
-    if (host_) rad_dev_free(host_, RAD_MEM_HOST_PINNED);
+void Driver::fini_extra() {
     if (img_host_) rad_dev_free(img_host_, RAD_MEM_HOST_PINNED);
-    host_ = nullptr;
     img_host_ = nullptr;
 }
 
@@ -254,15 +230,41 @@ int Driver::submit(std::unique_ptr<Request> r, std::string* why) {
                         (int64_t)r->outfill.x + r->outfill.w > r->width ||
                         (int64_t)r->outfill.y + r->outfill.h > r->height))
         return no("the outfill reference does not fit its destination");
+    int64_t ref_tok_sum = 0;
+    int64_t px = 0;
+    const int64_t max_ref_tok = ref_tokens_max(d);
+    for (const Pixels& p : r->refs) {
+        if (p.w <= 0 || p.h <= 0 || (int64_t)p.w > max_px_ / p.h ||
+            (int64_t)p.bf16.size() != (int64_t)p.w * p.h * d.pixel_channels)
+            return no("the reference picture dimensions do not match its pixel buffer");
+        const int64_t ref_tok = (int64_t)(p.w / d.latent_scale) * (p.h / d.latent_scale);
+        if (d.ref_latent_scale > 0 && (p.w % d.ref_latent_scale || p.h % d.ref_latent_scale))
+            return no("a reference picture's sides must be whole multiples of " +
+                      std::to_string(d.ref_latent_scale) + " pixels");
+        if (grounded_joint_ &&
+            (p.w % d.latent_scale || p.h % d.latent_scale ||
+             (d.vit_ref_area <= 0 && (p.w > r->width || p.h > r->height)) ||
+             (d.vit_ref_area > 0 && ref_tok > max_ref_tok)))
+            return no("the reference picture does not fit the latent grid");
+        px += (int64_t)p.w * p.h;
+        ref_tok_sum += ref_tok;
+    }
     for (const Branch* b : { &r->pos, &r->neg }) {
         if (b == &r->neg && !r->has_neg) continue;
         if (d.aux_tokens && (b->aux.empty() || (int64_t)b->aux.size() > d.aux_max_tokens))
             return no("the prompt is " + std::to_string(b->aux.size()) + " tokens to the "
                       "model's second tokenizer, which reads 1.." +
                       std::to_string(d.aux_max_tokens));
-        if (grounded_joint_ && (int64_t)b->tokens.size() - b->n_drop >
-                                   decl_.cond_rows - decl_.max_refs * decl_.max_tokens)
-            return no("the prompt with its pictures exceeds the conditioning token limit");
+        if (grounded_joint_) {
+            const int64_t txt_tok = (int64_t)b->tokens.size() - b->n_drop;
+            const int64_t txt_cap = decl_.cond_rows -
+                                    decl_.max_refs * (d.vit_ref_area > 0 ? max_ref_tok : decl_.max_tokens);
+            const bool over = d.vit_ref_area > 0
+                                  ? (txt_tok <= 0 || txt_tok + ref_tok_sum > decl_.cond_rows ||
+                                     (txt_cap > 0 && txt_tok > txt_cap))
+                                  : (txt_tok > txt_cap);
+            if (over) return no("the prompt with its pictures exceeds the conditioning token limit");
+        }
         if ((int64_t)b->tokens.size() > max_tok_)
             return no("the prompt is " + std::to_string(b->tokens.size()) + " tokens with its "
                       "pictures; a conditioning pass carries " + std::to_string(max_tok_));
@@ -274,73 +276,28 @@ int Driver::submit(std::unique_ptr<Request> r, std::string* why) {
                       "conditioning pass encodes " + std::to_string(max_enc_) +
                       " (--mm-max-patches)");
     }
-    int64_t px = 0;
-    for (const Pixels& p : r->refs) {
-        if (grounded_joint_ && (p.w <= 0 || p.h <= 0 || p.w % d.latent_scale ||
-                                p.h % d.latent_scale || p.w > r->width || p.h > r->height ||
-                                (int64_t)p.bf16.size() != (int64_t)p.w * p.h * d.pixel_channels))
-            return no("the reference picture does not fit the latent grid");
-        px += (int64_t)p.w * p.h;
+    if (r->inpaint) {
+        if ((int64_t)r->inp_mask.size() != tokens || r->inp_src.w != r->width ||
+            r->inp_src.h != r->height ||
+            (int64_t)r->inp_src.bf16.size() != (int64_t)r->inp_src.w * r->inp_src.h * d.pixel_channels)
+            return no("the mask's picture is not at the size being made");
+        px += (int64_t)r->inp_src.w * r->inp_src.h;
     }
-    if (r->inpaint) px += (int64_t)r->inp_src.w * r->inp_src.h;
     if (px > max_px_) return no("the pictures are larger than the staging holds");
-    if (r->inpaint && ((int64_t)r->inp_mask.size() != tokens || r->inp_src.w != r->width ||
-                       r->inp_src.h != r->height))
-        return no("the mask's picture is not at the size being made");
     if (r->previews < 0 || r->previews > 3) return no("partial_images must be 0..3");
     if (discrete() && (r->sampler < 0 || r->sampler >= RAD_GEN_SAMPLER_COUNT ||
                        !(decl_.samplers & (1u << r->sampler)) || r->scheduler < 0 ||
                        r->scheduler >= RAD_GEN_SCHED_COUNT))
         return no("the sampler or scheduler is not one this model serves");
     if ((uint32_t)r->cond_opts & ~decl_.cond_opts)
-        return no("a conditioning option (rebalance) this model does not serve");
+        return no("a conditioning option (rebalance or a mask) this model does not serve");
     r->ticket->t_submit_ns = (int64_t)rad_mono_ns();
-    std::lock_guard<std::mutex> lk(mu_);
-    if (closed_) {
-        if (why) *why = closed_why_;
-        return closed_status_;
-    }
     auto j = std::make_unique<Job>();
-    j->id = next_id_++;
     j->n_branch = nb;
     j->tokens = tokens;
     j->h_lat = (int32_t)(r->height / d.latent_scale);
     j->w_lat = (int32_t)(r->width / d.latent_scale);
-    j->req = std::move(r);
-    jobs_.push_back(std::move(j));
-    return RAD_OK;
-}
-
-void Driver::shutdown(const char* why, int status) {
-    std::lock_guard<std::mutex> lk(mu_);
-    closed_ = true;
-    closed_why_ = why ? why : "the engine stopped";
-    closed_status_ = status;
-    for (auto& j : jobs_) j->req->ticket->finish(status, closed_why_);
-}
-
-int64_t Driver::queued() const {
-    std::lock_guard<std::mutex> lk(mu_);
-    int64_t n = 0;
-    for (const auto& j : jobs_) if (!j->admitted) ++n;
-    return n;
-}
-
-int64_t Driver::running() const {
-    std::lock_guard<std::mutex> lk(mu_);
-    int64_t n = 0;
-    for (const auto& j : jobs_) if (j->admitted) ++n;
-    return n;
-}
-
-bool Driver::busy() const {
-    std::lock_guard<std::mutex> lk(mu_);
-    return !jobs_.empty();
-}
-
-Driver::Job* Driver::job_locked(uint64_t id) {
-    for (auto& j : jobs_) if (j->id == id) return j.get();
-    return nullptr;
+    return enqueue(std::move(j), std::move(r), why);
 }
 
 void Driver::release_kv_locked(Job& j) {
@@ -360,11 +317,6 @@ void Driver::release_locked(Job& j) {
     j.lanes.clear();
 }
 
-void Driver::fail_locked(Job& j, int status, const std::string& why) {
-    j.failed = true;
-    j.req->ticket->finish(status, why);
-}
-
 /* In arrival order; a request that does not fit stops the ones behind it. */
 int Driver::admit_locked() {
     for (auto& jp : jobs_) {
@@ -375,9 +327,10 @@ int Driver::admit_locked() {
         /* Build the layouts once; their length sizes the KV. */
         if (j.cond[0].lay.rows == 0) {
             j.ref_hw.clear();
+            const int64_t rls = decl_.ref_latent_scale > 0 ? decl_.ref_latent_scale
+                                                           : decl_.latent_scale;
             for (const Pixels& p : r.refs)
-                j.ref_hw.push_back({ (int32_t)(p.h / decl_.latent_scale),
-                                     (int32_t)(p.w / decl_.latent_scale) });
+                j.ref_hw.push_back({ (int32_t)(p.h / rls), (int32_t)(p.w / rls) });
             int64_t step_rows = 0;
             for (int b = 0; b < j.n_branch; ++b) {
                 std::string why;
@@ -385,7 +338,7 @@ int Driver::admit_locked() {
                     ? build_joint_layout(b ? r.neg : r.pos, decl_.pad_multiple,
                                          decl_.rope_hw_scale, decl_.rope_text_l != 0, j.ref_hw,
                                          &j.cond[b].lay, &why, grounded_joint_, j.h_lat, j.w_lat,
-                                         r.outfill)
+                                         r.outfill, decl_.rope_scheme)
                     : build_layout(b ? r.neg : r.pos, decl_.slot_rows, j.ref_hw, &j.cond[b].lay,
                                    &why);
                 if (s < 0) { fail_locked(j, s, why); break; }
@@ -396,6 +349,16 @@ int Driver::admit_locked() {
                                 "); this model conditions on at most " +
                                 std::to_string(max_rows_));
                     break;
+                }
+                if (joint()) {
+                    const int64_t padded_tok =
+                        (int64_t)(b ? r.neg : r.pos).tokens.size() + j.cond[b].lay.n_pad;
+                    if (padded_tok > max_tok_) {
+                        fail_locked(j, RAD_E_INVAL, "the padded prompt is " +
+                                    std::to_string(padded_tok) + " tokens; this step carries at "
+                                    "most " + std::to_string(max_tok_));
+                        break;
+                    }
                 }
                 step_rows += entry_rows(j, b);
             }
@@ -408,6 +371,7 @@ int Driver::admit_locked() {
             }
         }
         bool ok = true;
+        bool waiting_for_fleet = false;
         for (int b = 0; b < j.n_branch && ok && !joint(); ++b) {
             Cond& c = j.cond[b];
             if (c.have_kv) continue;
@@ -419,9 +383,10 @@ int Driver::admit_locked() {
             }
             c.seq = ((uint64_t)1 << 62) | next_seq_++;
             if (kv_->add_sequence(c.seq) < 0) { ok = false; break; }
-            const int s = kv_->ensure(c.seq, c.lay.rows);
+            const int s = kv_->ensure_admission(c.seq, c.lay.rows, -1, &waiting_for_fleet);
             if (s < 0) {
                 kv_->free_sequence(c.seq);
+                if (s != RAD_E_FULL) waiting_for_fleet = false;
                 ok = false;
                 break;
             }
@@ -429,14 +394,15 @@ int Driver::admit_locked() {
         }
         if (j.failed) continue;
         if (!ok) {
-            /* KV is short: release what this request took and wait, unless nothing is running
-             * that would free any. */
+            /* KV is short: release what this request took and wait if another job is running or
+             * the fleet can still grow this flex cache (e.g. while a load or restore completes).
+             * Otherwise nothing can free it, so refuse it as a request this deployment cannot serve. */
             release_kv_locked(j);
             bool running = false;
             for (const auto& o : jobs_) running = running || o->admitted;
-            if (running) break;
-            fail_locked(j, RAD_E_FULL, "the KV cache cannot hold this prompt, and nothing is running "
-                                       "that would free it; try a shorter prompt");
+            if (running || waiting_for_fleet) break;
+            fail_locked(j, RAD_E_INVAL, "the KV cache cannot hold this prompt, and nothing is running "
+                                        "that would free it; try a shorter prompt");
             continue;
         }
         if (discrete()) {
@@ -462,8 +428,12 @@ int Driver::admit_locked() {
             Cond& c = j.cond[b];
             if (joint()) {
                 c.rope_img_f.assign((size_t)(4 * j.tokens), 0.0f);
-                grid_rope_f(decl_.rope_hw_scale, 0.0f, j.h_lat, j.w_lat, c.rope_img_f.data(),
-                            j.tokens);
+                if (decl_.rope_scheme == RAD_GEN_ROPE_QWEN)
+                    qwen_grid_rope_f((float)decl_.rope_img_offset, j.h_lat, j.w_lat,
+                                     c.rope_img_f.data(), j.tokens);
+                else
+                    grid_rope_f(decl_.rope_hw_scale, 0.0f, j.h_lat, j.w_lat, c.rope_img_f.data(),
+                                j.tokens);
             } else {
                 c.rope_img.assign((size_t)(3 * j.tokens), 0);
                 image_rope(c.lay.next_pos, j.h_lat, j.w_lat, c.rope_img.data(), j.tokens);
@@ -497,17 +467,6 @@ int Driver::admit_locked() {
 }
 
 /* ================================================================== staging */
-int Driver::upload() {
-    for (size_t r = 0; r < ranks_.size(); ++r)
-        for (int g = 0; g < R_N; ++g) {
-            if (reg_[g].used <= 0) continue;
-            const int st = rad_memcpy_async((char*)dev_[r] + reg_[g].off, host_ + reg_[g].off,
-                                            reg_[g].used, ranks_[r].stream);
-            if (st < 0) { fatal_ = st; return st; }
-        }
-    return RAD_OK;
-}
-
 void Driver::finish_batches(int64_t n_tok, int64_t n_seq, int32_t max_q, int step) {
     for (size_t r = 0; r < ranks_.size(); ++r) {
         RadBatch& B = out_[r];
@@ -537,6 +496,9 @@ void Driver::finish_batches(int64_t n_tok, int64_t n_seq, int32_t max_q, int ste
         B.enc_coord = nullptr;
         B.enc_n_seg = 0;
         B.enc_cu = nullptr;
+        B.enc_max_seg = 0;
+        B.enc_seg_h = nullptr;
+        B.enc_seg_w = nullptr;
         K.group = (rad_kvgroup)kv_group_;
         K.slot_mapping = reg_[R_SLOT].used > 0 ? dptr<int32_t>(ri, R_SLOT) : nullptr;
         K.block_table = dptr<int32_t>(ri, R_BT);
@@ -590,26 +552,7 @@ void Driver::finish_batches(int64_t n_tok, int64_t n_seq, int32_t max_q, int ste
 }
 
 /* ================================================================== the passes */
-const RadBatch* Driver::next(int step) {
-    std::lock_guard<std::mutex> lk(mu_);
-    pass_ = Pass{};
-    dec_bytes_ = 0;
-    rb_.clear();
-    if (closed_) return nullptr;
-    /* Retire finished, failed and cancelled jobs, returning their KV and lanes before admitting.
-     * Safe because next() runs between passes, with nothing in flight. */
-    for (auto it = jobs_.begin(); it != jobs_.end();) {
-        Job& j = **it;
-        const bool cancelled = j.req->ticket->cancel.load(std::memory_order_acquire);
-        const bool gone = j.failed || cancelled || (j.admitted && j.images_done >= j.req->n);
-        if (!gone) { ++it; continue; }
-        if (cancelled && !j.failed && j.images_done < j.req->n)
-            j.req->ticket->finish(RAD_E_CANCELLED, "the request was cancelled");
-        release_locked(j);
-        it = jobs_.erase(it);
-    }
-    admit_locked();
-
+const RadBatch* Driver::pick_pass_locked(int step) {
     /* 1. A decode an image is owed. */
     for (int32_t l = 0; l < (int32_t)lanes_.size(); ++l) {
         Lane& ln = lanes_[(size_t)l];
@@ -655,13 +598,8 @@ const RadBatch* Driver::next(int step) {
     return b;
 }
 
-const RadBatch* Driver::batch_for(int rank) const {
-    if (rank < 0 || (size_t)rank >= out_.size() || pass_.kind == 0) return nullptr;
-    return &out_[(size_t)rank];
-}
-
 const RadBatch* Driver::build_cond(Job& j, int branch, int step) {
-    for (int g = 0; g < R_N; ++g) reg_[g].used = 0;
+    clear_regions();
     const Request& r = *j.req;
     const Branch& br = branch ? r.neg : r.pos;
     const Cond& c = j.cond[branch];
@@ -792,12 +730,20 @@ const RadBatch* Driver::build_cond(Job& j, int branch, int step) {
      * for the life of the pass. */
     host_bidi_ = c.lay.bidi;
     host_px_ = pxh;
+    host_enc_seg_h_ = std::move(sm.seg_h);
+    host_enc_seg_w_ = std::move(sm.seg_w);
     /* The joint layout's conditioning goes to every lane of the request. */
     host_lanes_ = inp || joint() ? j.lanes : std::vector<int32_t>{};
     /* The lanes on the device too: an op copies the inpainting latent and mask into each. */
     if (!host_lanes_.empty()) {
-        std::memcpy(hptr<int32_t>(R_LANE), host_lanes_.data(), host_lanes_.size() * 4);
-        reg_[R_LANE].used = (int64_t)host_lanes_.size() * 4;
+        const int64_t lane_bytes = (int64_t)host_lanes_.size() * 4;
+        if (lane_bytes > reg_[R_LANE].bytes) {
+            RAD_ERR("image generator: %zu lanes exceed R_LANE staging (%lld bytes)",
+                    host_lanes_.size(), (long long)reg_[R_LANE].bytes);
+            return nullptr;
+        }
+        std::memcpy(hptr<int32_t>(R_LANE), host_lanes_.data(), (size_t)lane_bytes);
+        reg_[R_LANE].used = lane_bytes;
     }
 
     if (upload() < 0) return nullptr;
@@ -819,6 +765,8 @@ const RadBatch* Driver::build_cond(Job& j, int branch, int step) {
         B.enc_n_seg = sm.n_seg;
         B.enc_cu = sm.n_seg ? dptr<int32_t>(ri, R_ENCCU) : nullptr;
         B.enc_max_seg = sm.max_seg;
+        B.enc_seg_h = sm.n_seg ? host_enc_seg_h_.data() : nullptr;
+        B.enc_seg_w = sm.n_seg ? host_enc_seg_w_.data() : nullptr;
         B.gen = RAD_GEN_PASS_COND;
         kout_[rr].block_table_pitch = (int64_t)bt.size();
         G = RadGenBatch{};
@@ -1131,9 +1079,7 @@ const RadBatch* Driver::build_decode(int32_t l, bool preview, int step) {
     return &out_[0];
 }
 
-int Driver::done() {
-    std::lock_guard<std::mutex> lk(mu_);
-    const uint64_t now = rad_mono_ns();
+void Driver::finish_pass_locked(int64_t now) {
     switch (pass_.kind) {
     case RAD_GEN_PASS_COND: {
         Job* j = job_locked(pass_.job);
@@ -1191,10 +1137,6 @@ int Driver::done() {
     default:
         break;
     }
-    pass_ = Pass{};
-    dec_bytes_ = 0;
-    rb_.clear();
-    return RAD_OK;
 }
 
 }  /* namespace gen */

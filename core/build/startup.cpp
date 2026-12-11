@@ -64,6 +64,7 @@ int rad_engine_claim(const std::string& arch_plugin, int n_ranks, int* slot_base
 
 void rad_engine_release(const std::string& arch_plugin, int slot_base, int n_ranks) {
     std::lock_guard<std::mutex> lk(g_claim_mu);
+    if (slot_base < 0) return;
     for (int i = 0; i < n_ranks && slot_base + i < RAD_MAX_SLOTS; ++i) g_slot_held[slot_base + i] = false;
     auto it = g_arch_engines.find(arch_plugin);
     if (it != g_arch_engines.end() && --it->second <= 0) g_arch_engines.erase(it);
@@ -79,7 +80,7 @@ int rad_reference_ops(const Program& p, std::vector<std::string>* out) {
     int n = 0;
     for (size_t i = 1; i < p.ops.size(); ++i) {
         const OpInfo& oi = p.ops[i];
-        if (oi.lora_declined) continue;   /* never handed out, so never issued (rad_builder.cpp) */
+        if (oi.lora_declined || oi.optional_declined) continue;   /* never handed out, so never issued (rad_builder.cpp) */
         bool real = false;
         for (const Band& b : oi.bands)
             for (int d = 0; d < RAD_N_DOMAINS && !real; ++d)
@@ -169,47 +170,55 @@ static int pick_arch(Registry& r, const std::string& home, const std::string& ar
     for (const Plugin& p : r.plugins()) {
         if (p.kind == RAD_PLUGIN_KERNEL) {
             out->kernels.push_back({ p.name, p.version });
-        } else if (p.kind == RAD_PLUGIN_ARCH && !arch_id.empty() && p.arch_id == arch_id &&
-                   p.arch_quant == quant) {
-            out->arch_plugin  = p.name;
-            out->arch_version = p.version;
-            out->arch_id      = p.arch_id;
-            out->arch_quant   = p.arch_quant;
+        } else if (p.kind == RAD_PLUGIN_ARCH && !arch_id.empty()) {
+            for (const Plugin::ArchClaim& c : p.arch_claims) {
+                if (c.arch_id == arch_id && c.quant == quant) {
+                    out->arch_plugin  = p.name;
+                    out->arch_version = p.version;
+                    out->arch_id      = c.arch_id;
+                    out->arch_quant   = c.quant;
+                }
+            }
         }
     }
 
-    /* An imported quantisation is served by the family's quantised plugin (startup.h). A plugin
-     * that declines imports (rad_arch_serves_imports) is left out of the family here: neither
-     * counted as a second quantised plugin nor picked as the only one. Block-scaled fp8 reads
-     * stock weight by weight, so a family with no plugin claiming it is served the same way: the
-     * plugin declares each weight at the encoding it finds (Qwen3.8-Flash-Next-FP8: fp8 routed
-     * experts beside bf16 linears, served by qwen4exp_fp8). */
+    /* An imported quantisation is served by the family's quantised plugin (startup.h). A claim
+     * that declines imports (RAD_ARCH_CLAIM_NO_IMPORTS / rad_arch_serves_imports) is left out of
+     * the family here: neither counted as a second quantised claim nor picked as the only one.
+     * Block-scaled fp8 reads stock weight by weight, so a family with no plugin claiming it is
+     * served the same way: the plugin declares each weight at the encoding it finds
+     * (Qwen3.8-Flash-Next-FP8: fp8 routed experts beside bf16 linears, served by qwen4exp_fp8). */
     const bool stock = quant == "fp8_e4m3";
     if ((imported || stock) && !arch_id.empty() && out->arch_plugin.empty()) {
-        std::vector<const Plugin*> fam, quantised;
-        for (const Plugin& p : r.plugins())
-            if (p.kind == RAD_PLUGIN_ARCH && p.arch_id == arch_id && p.arch_serves_imports) {
-                fam.push_back(&p);
-                if (!p.arch_quant.empty()) quantised.push_back(&p);
+        struct Cand { const Plugin* p; const Plugin::ArchClaim* c; };
+        std::vector<Cand> fam, quantised;
+        for (const Plugin& p : r.plugins()) {
+            if (p.kind != RAD_PLUGIN_ARCH) continue;
+            for (const Plugin::ArchClaim& c : p.arch_claims) {
+                if (c.arch_id == arch_id && c.serves_imports) {
+                    fam.push_back({ &p, &c });
+                    if (!c.quant.empty()) quantised.push_back({ &p, &c });
+                }
             }
-        const Plugin* pick = quantised.size() == 1 ? quantised[0]
-                           : quantised.empty() && fam.size() == 1 ? fam[0] : nullptr;
+        }
+        const Cand* pick = quantised.size() == 1 ? &quantised[0]
+                         : quantised.empty() && fam.size() == 1 ? &fam[0] : nullptr;
         if (!pick && quantised.size() > 1) {
             std::string names;
-            for (const Plugin* p : quantised) names += (names.empty() ? "" : ", ") + p->arch_quant;
+            for (const Cand& x : quantised) names += (names.empty() ? "" : ", ") + x.c->quant;
             RAD_ERR("'%s' is quantised by %s and imported weight by weight, and '%s' has more than "
                     "one quantised plugin (%s) to serve it; none is chosen for it",
                     arch_id.c_str(), quant.c_str(), arch_id.c_str(), names.c_str());
             return RAD_E_NOTFOUND;
         }
         if (pick) {
-            out->arch_plugin  = pick->name;
-            out->arch_version = pick->version;
-            out->arch_id      = pick->arch_id;
-            out->arch_quant   = pick->arch_quant;
+            out->arch_plugin  = pick->p->name;
+            out->arch_version = pick->p->version;
+            out->arch_id      = pick->c->arch_id;
+            out->arch_quant   = pick->c->quant;
             RAD_INFO("quantisation '%s' is read weight by weight; '%s' serves it as %s",
-                     quant.c_str(), pick->name.c_str(),
-                     pick->arch_quant.empty() ? "(unquantised)" : pick->arch_quant.c_str());
+                     quant.c_str(), pick->p->name.c_str(),
+                     pick->c->quant.empty() ? "(unquantised)" : pick->c->quant.c_str());
         }
     }
 
@@ -225,10 +234,12 @@ static int pick_arch(Registry& r, const std::string& home, const std::string& ar
         std::string have, same;
         for (const Plugin& p : r.plugins()) {
             if (p.kind != RAD_PLUGIN_ARCH) continue;
-            const std::string q = p.arch_quant.empty() ? "(unquantised)" : p.arch_quant;
-            if (!have.empty()) have += ", ";
-            have += p.arch_id + " @ " + q;
-            if (p.arch_id == arch_id) { if (!same.empty()) same += ", "; same += q; }
+            for (const Plugin::ArchClaim& c : p.arch_claims) {
+                const std::string q = c.quant.empty() ? "(unquantised)" : c.quant;
+                if (!have.empty()) have += ", ";
+                have += c.arch_id + " @ " + q;
+                if (c.arch_id == arch_id) { if (!same.empty()) same += ", "; same += q; }
+            }
         }
         if (!same.empty())
             RAD_ERR("no architecture plugin claims '%s' at quantisation '%s'. '%s' is served at: "
@@ -247,7 +258,7 @@ static int pick_arch(Registry& r, const std::string& home, const std::string& ar
 
 int rad_tools_load_plugins(const std::string& home, const std::vector<std::string>& hierarchy,
                            const std::string& arch_id, const std::string& quant,
-                           LoadedPlugins* out, bool imported) {
+                           LoadedPlugins* out, bool imported, bool load_tune) {
     if (!out) return RAD_E_INVAL;
     *out = LoadedPlugins{};
 
@@ -257,9 +268,10 @@ int rad_tools_load_plugins(const std::string& home, const std::vector<std::strin
      * reads the homes, a later one finds the set loaded and only picks its architecture. The home
      * and the hierarchy are server-level settings, so every engine asks for the same set; a
      * different one is refused rather than served from the wrong libraries. */
+    static bool loaded_ok = false;
     static std::string loaded_home;
     static std::vector<std::string> loaded_hierarchy;
-    if (!r.plugins().empty()) {
+    if (loaded_ok && !r.plugins().empty()) {
         if (home != loaded_home || hierarchy != loaded_hierarchy) {
             RAD_ERR("the plugin set is already loaded from %s; every model in a process uses the "
                     "same radiance-home and kernels", loaded_home.c_str());
@@ -267,8 +279,14 @@ int rad_tools_load_plugins(const std::string& home, const std::vector<std::strin
         }
         return pick_arch(r, home, arch_id, quant, out, imported);
     }
-    loaded_home = home;
-    loaded_hierarchy = hierarchy;
+    auto reset_on_fail = [&](int rc) {
+        r.close();
+        loaded_ok = false;
+        loaded_home.clear();
+        loaded_hierarchy.clear();
+        return rc;
+    };
+    if (!r.plugins().empty()) r.close();
 
     /* Kernels first, in hierarchy order, then architectures (unordered: no two may claim the same
      * id). A home need not have every directory, but kernels/ and architectures/ must each exist
@@ -277,32 +295,66 @@ int rad_tools_load_plugins(const std::string& home, const std::vector<std::strin
     std::vector<std::string> kdirs = home_subdirs(home, "kernels");
     if (kdirs.empty()) kdirs.push_back(first + "/kernels");
     int s = r.load_dirs(kdirs, hierarchy);
-    if (s < 0) return s;
+    if (s < 0) return reset_on_fail(s);
 
     std::vector<std::string> adirs = home_subdirs(home, "architectures");
     if (adirs.empty()) adirs.push_back(first + "/architectures");
     s = r.load_dirs(adirs, {});
-    if (s < 0) return s;
+    if (s < 0) return reset_on_fail(s);
 
     /* Quantisers: rad-convert drives them, and the oracle decodes through them for schemes the
      * core does not define. Optional. */
     const std::vector<std::string> qdirs = home_subdirs(home, "quantizers");
     if (!qdirs.empty()) {
         s = r.load_dirs(qdirs, {});
-        if (s < 0) return s;
+        if (s < 0) return reset_on_fail(s);
     }
 
-    RAD_TRY(r.check_complete());
+    s = r.check_complete();
+    if (s < 0) return reset_on_fail(s);
 
     /* The tuning cache, once the kernel set is known. A missing file leaves every shape on its
      * plugin's first variant. Logged when it has rows; --debug-graph shows the per-shape
-     * source. */
-    const std::string tune = rad_home_file(home, TuneCache::rel_path(rad_machine_key()));
-    const std::string tune_home = tune.substr(0, tune.size() - TuneCache::rel_path(rad_machine_key()).size() - 1);
-    const int n_tuned = r.load_tune(tune_home);
-    if (n_tuned > 0) RAD_INFO("tune cache: %d row(s) from %s", n_tuned, tune.c_str());
+     * source. GPU engines pass load_tune=false and load the per-card cache once their device is
+     * bound, avoiding a spurious card-0 cache log on heterogeneous fleets. */
+    if (load_tune) {
+        const std::string rel = TuneCache::rel_path(rad_machine_key());
+        const std::string tune = rad_home_file(home, rel);
+        const std::string tune_home = tune.substr(0, tune.size() - rel.size() - 1);
+        const int n_tuned = r.load_tune(tune_home);
+        if (n_tuned > 0) RAD_INFO("tune cache: %d row(s) from %s", n_tuned, tune.c_str());
+    }
 
+    loaded_home = home;
+    loaded_hierarchy = hierarchy;
+    loaded_ok = true;
     return pick_arch(r, home, arch_id, quant, out, imported);
+}
+
+int rad_tools_scan_plugin_options(const std::string& home, const std::vector<std::string>& hierarchy,
+                                  std::vector<PluginOptionSchema>* out) {
+    if (!out) return RAD_E_INVAL;
+    out->clear();
+    /* A registry of its own: scanning registers nothing, but a set that had loaded something would
+     * be refused (registry.h). The directories are the ones rad_tools_load_plugins reads. */
+    Registry r;
+    int first_error = RAD_OK;
+    auto scan = [&](const std::vector<std::string>& dirs, const std::vector<std::string>& hier) {
+        std::vector<PluginOptionSchema> part;
+        const int s = r.scan_options(dirs, hier, &part);
+        if (s < 0 && first_error == RAD_OK) first_error = s;
+        out->insert(out->end(), part.begin(), part.end());
+    };
+    const std::string first = rad_home_dirs(home).front();
+    std::vector<std::string> kdirs = home_subdirs(home, "kernels");
+    if (kdirs.empty()) kdirs.push_back(first + "/kernels");
+    scan(kdirs, hierarchy);
+    std::vector<std::string> adirs = home_subdirs(home, "architectures");
+    if (adirs.empty()) adirs.push_back(first + "/architectures");
+    scan(adirs, {});
+    const std::vector<std::string> qdirs = home_subdirs(home, "quantizers");
+    if (!qdirs.empty()) scan(qdirs, {});
+    return first_error;
 }
 
 /* Optional export. Without it, or on failure, every field is zero and the caller uses its own

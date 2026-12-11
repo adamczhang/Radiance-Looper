@@ -1,5 +1,5 @@
 /* loop_module_test.cpp -- the loop's modules on a card, against the phase 1 reference's golden
- * vectors (plan/looped-qfn/out/ref/golden, written by loop_ref.py from the real adapter).
+ * vectors (LOOP_TEST_GOLDEN, written by a Python reference from the real adapter).
  *
  * What runs is what the plugin issues, kernel for kernel: loopk's two device rows and the stock
  * libr4d's lora_shrink / lora_expand rows, over the arrays arch/qwen4exp_fp8/loop/loop_adapter.cpp folds (the

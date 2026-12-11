@@ -14,6 +14,11 @@
 namespace rad {
 namespace aql {
 
+/* Write the buffered RADIANCE_AQL_STAMP rows and close the CSV: what std::atexit registers when
+ * stamping is on, and what rad_dev_flush_stamps() calls for a process that exits by std::_Exit()
+ * and so skips atexit. No-op when nothing was stamped; safe twice. */
+void stamps_at_exit();
+
 /* ------------------------------------------------------------------ code objects */
 
 /* One kernel argument as laid out in the code object's metadata. `hidden` names the implicit
@@ -65,12 +70,20 @@ bool code_object_kernels(const void* elf, size_t size, std::vector<KernelMeta>* 
  * Extra fence scope for the next dispatch on this thread, beyond the agent scope every kernel
  * gets. Set by the backend around its own blits; cleared by the dispatch that consumes it. */
 enum : uint8_t { kFenceAcquireSystem = 1, kFenceReleaseSystem = 2 };
-void set_next_fence(uint8_t f);
 
 /* ------------------------------------------------------------------ test hooks */
 
+/* Enable or disable HSA command-processor queue profiling on all AQL streams (off by default
+ * so normal inference pays zero CP-profiler overhead; enabled by --profile, RADIANCE_AQL_STAMP,
+ * or RADIANCE_AQL_PROFILE=1). */
+void set_profiling_enabled(bool on);
+/* The last value set_profiling_enabled was given (the env vars aside). */
+bool profiling_enabled();
+
 /* Whether the signal behind a rad_ride token could be handed out again now (tests/device_test.cpp). */
 bool ride_reusable(void* token);
+/* Signals the pool has ever made, live or free: bounded under a workload that recycles them. */
+int64_t signals_made();
 
 /* `pairs` launches of two chained kernels onto `stream`, one behind the other: the first stores
  * i + 1 over the 64 words at `x`; the second loads x[0] the way a kernel loads a value all its
@@ -91,6 +104,20 @@ int chain_marks(void* stream, unsigned* seen, unsigned n);
  * RAD_E_UNSUPPORTED in a build without the backend. */
 int chain_asks(void* stream, const void* src, void* dst, uint64_t bytes, unsigned* seen, unsigned n);
 
+/* Whether launches on `stream` chain now: the engine asked for them (rad_dev_chain_infer), the
+ * backend writes the record a chained form reads, and the argument ring is in VRAM. A card that
+ * keeps its ring in pinned host memory does not chain, so a test whose subject is what a chained
+ * launch finds there skips on it (tests/device_test.cpp). */
+int chains(void* stream);
+
+/* Whether RADIANCE_AQL_CHAIN=0 disabled chained launches at the AQL stream layer while keeping
+ * kernel arguments in VRAM and leaving rad_dev_chain_enabled() intact for lane-0 prefetching. */
+bool chain_env_off();
+
+/* Non-null reason when every AQL device disables chaining by default (host-memory kargs or
+ * low-CU guard without RADIANCE_AQL_HOST_CHAIN=1). */
+const char* chain_blocked_why();
+
 }  // namespace aql
 }  // namespace rad
 
@@ -106,6 +133,10 @@ int rad_aql_blit_copy(void* dst, const void* src, uint64_t bytes, void* stream, 
 int rad_aql_blit_copy2d(void* dst, uint64_t dpitch, const void* src, uint64_t spitch,
                         uint64_t width, uint64_t height, void* stream);
 int rad_aql_blit_fill(void* dst, int value, uint64_t bytes, void* stream);
+/* rad_memcpy_2d_cvt_async's kernels: `n` elements a row, a pair rad_cvt::pair_ok accepts, each
+ * side's base and pitch aligned to its own element. */
+int rad_aql_blit_cvt2d(void* dst, uint64_t dpitch, int dst_dtype, const void* src, uint64_t spitch,
+                       int src_dtype, uint64_t n, uint64_t height, void* stream);
 /* rad_memcpy_ranges_async's kernel: `prefix` a multiple of 16, both bases 16-byte aligned. */
 int rad_aql_blit_ranges(void* dst, const void* src, uint64_t prefix, const RadCopyRange* ranges,
                         int n, void* stream);

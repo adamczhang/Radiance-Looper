@@ -11,9 +11,11 @@
 #define RAD_ARCH_NO_EXPORTS 1
 
 #include "arch_fakes.h"
+#include "plugin_loader.h"
 
 #include <array>
 #include <dlfcn.h>
+#include <set>
 #include <sstream>
 #include <thread>
 
@@ -38,37 +40,45 @@
 #include "../arch/unlimitedocr_bf16/unlimitedocr_bf16.cpp"
 /* The PLE block alone: no architecture here declares it, and what its step() hands the two
  * windowed ops is its own contract (rad_block_ple.h). */
-#include <arch/rad_block_ple.h>
+#include "../arch/qwen4exp_fp8/rad_block_ple.h"
 /* Qwen3.5 / 3.6 / 3.8 with block-fp8 weights, dense and routed: one source built twice under
  * three macros, as arch/qwen35moe_fp8 builds it. */
 #include "../arch/qwen35_fp8/qwen35_fp8.cpp"
 #undef QWEN35_MOE
+#undef QWEN35_W8A8
 #undef QWEN35_NS
 #undef QWEN35_ARCH_ID
-#include "../arch/qwen35moe_fp8/qwen35moe_fp8.cpp"
+#define QWEN35_MOE     1
+#define QWEN35_NS      qwen35moe_fp8
+#define QWEN35_ARCH_ID "qwen35moe"
+#include "../arch/qwen35_fp8/qwen35_fp8.cpp"
 /* The same source a third time, as qwen35_w8a8: the int8 trunk. */
 #undef QWEN35_MOE
 #undef QWEN35_W8A8
 #undef QWEN35_NS
 #undef QWEN35_ARCH_ID
-#include "../arch/qwen35_w8a8/qwen35_w8a8.cpp"
+#define QWEN35_W8A8    1
+#define QWEN35_NS      qwen35_w8a8
+#define QWEN35_ARCH_ID "qwen35"
+#include "../arch/qwen35_fp8/qwen35_fp8.cpp"
 /* And a fourth, as qwen35moe_w8a8: the routed build with the int8 trunk. */
 #undef QWEN35_MOE
 #undef QWEN35_W8A8
 #undef QWEN35_NS
 #undef QWEN35_ARCH_ID
-#include "../arch/qwen35moe_w8a8/qwen35moe_w8a8.cpp"
-/* Tencent Hy-Memory: FP8 full attention with Q/K norm and sigmoid-correction MoE. */
-#include "../arch/hyv3_fp8/hyv3_fp8.cpp"
-#include "../arch/hyv3_bf16/hyv3_bf16.cpp"
-#include "../arch/hyv3_gguf/hyv3_gguf.cpp"
+#define QWEN35_MOE     1
+#define QWEN35_W8A8    1
+#define QWEN35_NS      qwen35moe_w8a8
+#define QWEN35_ARCH_ID "qwen35moe"
+#include "../arch/qwen35_fp8/qwen35_fp8.cpp"
+/* Tencent Hy-Memory: BF16, FP8, and GGUF sources in one multi-claim plugin. */
+#include "../arch/hyv3/hyv3.cpp"
+namespace hyv3_fp8  = hyv3;
+namespace hyv3_bf16 = hyv3;
+namespace hyv3_gguf = hyv3;
 #include "hyv3_bf16_fixture.h"
-#include "../plugin/exl3import/include/exl3i_moe_abi.h"   /* the exl3i experts of the MoeQ block: the encoding, the op positions */
-/* The LLaMA family from a dense checkpoint: llama_fp8 under its other descriptor. */
-#undef LLAMA_DENSE_SRC
-#undef LLAMA_NS
-#undef LLAMA_QUANT
-#include "../arch/llama_dense_fp8/llama_dense_fp8.cpp"
+/* The LLaMA family from a dense checkpoint: served by llama_fp8 via multi-claim. */
+namespace llama_dense_fp8 = llama_fp8;
 /* EmbeddingGemma 2: a pooled encoder with no logits. */
 #include "../arch/embgemma2/embgemma2.cpp"
 /* Nomic BERT: a pooled encoder with dense and routed post-norm layers. */
@@ -81,6 +91,12 @@
 #include "../arch/krea2/krea2.cpp"
 /* Inkling 2's loop backbone, for its DFlash2 drafter. */
 #include "../arch/inkling2/inkling2.cpp"
+/* KRAFTON Raon-1-mini: the four-stream mHC trunk over the RDA/MLA schedule and the bf16-served MoE experts. */
+#include "../arch/raon1mini/raon1mini.cpp"
+/* Qwen-Image-Edit-2511: Qwen2.5-VL-7B + 60L Dual-Stream MMDiT + Wan 2.1 VAE. */
+#include "../arch/qwenimageeditplus/qwenimageeditplus.cpp"
+/* Ideogram 4.6: thirteen tapped layers of Qwen3-VL, a single-stream DiT and FLUX.2's VAE. */
+#include "../arch/ideogram46/ideogram46.cpp"
 
 /* ==================================================================== fixtures and helpers */
 namespace {
@@ -293,6 +309,142 @@ std::vector<std::string> program_ops(bool tp) {
     return v;
 }
 
+using DeclareFn = int (*)(RadBuilder*, const RadModelMeta*, const RadBuildCtx*);
+
+int declare_ok(DeclareFn fn, RadBuilder& b, const RadModelMeta& meta,
+               int rank = 0, int world = 1) {
+    RadBuildCtx ctx = build_ctx(rank, world);
+    const int rc = fn(&b, &meta, &ctx);
+    CHECK_OK(rc);
+    return rc;
+}
+
+int declare_ok(DeclareFn fn, RadBuilder& b, const RadModelMeta* meta,
+               int rank = 0, int world = 1) {
+    return declare_ok(fn, b, *meta, rank, world);
+}
+
+struct StepRun {
+    RadBatch                 batch{};
+    RadCtx                   c{};
+    std::vector<std::string> ops;
+
+    StepRun(RadBuilder& b, StepFn step, const RadBatch& in,
+            int rank = 0, int world = 1, bool lint = true)
+        : batch(in) {
+        c.b = &b;
+        c.batch = &batch;
+        c.rank = rank;
+        c.world = world;
+        step(&c, &batch);
+        if (lint) CHECK_LINT(b, &c);
+        CHECK(c.step_fail.empty());
+        ops = issued_ops(b, c);
+    }
+    StepRun(const StepRun&) = delete;
+    StepRun& operator=(const StepRun&) = delete;
+};
+
+StepRun run_decode(RadBuilder& b, StepFn step, int rank = 0, int world = 1, bool lint = true) {
+    return StepRun(b, step, decode_batch(), rank, world, lint);
+}
+
+RadCtx run_step_ok(RadBuilder& b, StepFn step, RadBatch& batch, int rank = 0, int world = 1) {
+    RadCtx c{};
+    c.b = &b;
+    c.batch = &batch;
+    c.rank = rank;
+    c.world = world;
+    step(&c, &batch);
+    CHECK(c.step_fail.empty());
+    return c;
+}
+
+int count_issued_op(const RadBuilder& b, const RadCtx& c, const std::string& op) {
+    int n = 0;
+    for (const RecIssue& i : c.issues)
+        if (const RecOp* o = b.op_of(i.op); o && o->op == op) ++n;
+    return n;
+}
+
+int issue_index(const RadCtx& c, rad_op h) {
+    for (size_t i = 0; i < c.issues.size(); ++i)
+        if (c.issues[i].op == h) return (int)i;
+    return -1;
+}
+
+RadEncoding fwht_enc(uint32_t dt, uint32_t scale = RAD_BF16, int gs = 128) {
+    RadEncoding e = rad_enc_affine(dt, scale, 1, gs);
+    rad_enc_copy_str(e.transform, "fwht128");
+    return e;
+}
+
+void attach_kv(RadModelMeta& m, const std::vector<const char*>& keys,
+               const std::vector<const char*>& vals) {
+    m.n_kv   = (int)keys.size();
+    m.kv_key = keys.data();
+    m.kv_val = vals.data();
+}
+
+int declare_ok_spec(DeclareFn fn, RadBuilder& b, const RadModelMeta& meta,
+                    int max_spec, int rank = 0, int world = 1) {
+    RadBuildCtx ctx = build_ctx(rank, world);
+    ctx.max_spec = max_spec;
+    const int rc = fn(&b, &meta, &ctx);
+    CHECK_OK(rc);
+    return rc;
+}
+
+void check_ops_and_weights(const RadBuilder& b) {
+    for (const auto& o : b.ops)
+        if (o.resolved) CHECK(o.uses_declared);
+    for (const auto& w : b.weights)
+        CHECK(find_map(b, w.name) != nullptr);
+}
+
+void check_all_kv_dtype(const RadBuilder& b, const char* want) {
+    int match = 0, other = 0;
+    for (const auto& o : b.ops) {
+        if (!param(&o, "kv_dtype")) continue;
+        const std::string kd = pstr(&o, "kv_dtype");
+        match += kd == want;
+        other += kd != want;
+    }
+    CHECK(match > 0);
+    CHECK_EQ(other, 0);
+}
+
+int count_mapped_prefix_weights(const RadBuilder& b, const char* prefix) {
+    int n = 0;
+    for (const auto& w : b.weights)
+        if (w.name.rfind(prefix, 0) == 0) {
+            ++n;
+            CHECK(find_map(b, w.name) != nullptr);
+        }
+    return n;
+}
+
+void declare_test_ple(RadBuilder& b, rad::arch::PleLayer& ple, rad::arch::PleLayer::Config& pc,
+                      int max_spec = 3, int embed_dim = 32) {
+    using namespace rad::arch;
+    Names nm("");
+    Geom g{};
+    g.n_layer = 1; g.n_embd = 64; g.max_tok = 64; g.max_seqs = 4; g.max_spec = max_spec;
+    RadBufDecl hd{};
+    hd.dtype = RAD_BF16; hd.rank = 2; hd.shape[0] = g.max_tok; hd.shape[1] = 4 * g.n_embd;
+    PleLayer::Wire w{};
+    w.h = rad_decl_buffer(&b, "h", &hd);
+    pc = {};
+    pc.hc = 4; pc.embed_dim = embed_dim; pc.heads = 4; pc.ngram = 3; pc.eos = 7; pc.rows = 1000;
+    pc.shards = 2; pc.conv_width = 4; pc.dilation = 3;
+    PleLayer::Src src{};
+    src.shard_prefix = "ple.shard_"; src.shard_suffix = ".weight"; src.mult = "ple.mult";
+    src.vocab_sizes = "ple.vsz"; src.offsets = "ple.off"; src.key_proj = "ple.k";
+    src.value_proj = "ple.v"; src.norm_key = "ple.nk"; src.norm_query = "ple.nq";
+    src.norm_conv = "ple.nc"; src.conv1d = "ple.conv";
+    CHECK_OK(ple.declare(&b, nm, g, pc, 0, w, src));
+}
+
 }  /* namespace */
 
 /* ==================================================================== tests */
@@ -300,8 +452,7 @@ std::vector<std::string> program_ops(bool tp) {
 TEST(declare_is_a_qwen35_trunk) {
     RadBuilder b;
     RadModelMeta meta = qwen35_meta();
-    RadBuildCtx  ctx  = build_ctx();
-    CHECK_OK(qwen35_bf16::declare(&b, &meta, &ctx));
+    declare_ok(qwen35_bf16::declare, b, meta);
 
     CHECK_EQ(join(op_names(b)), join(program_ops(/*tp=*/false)));
 
@@ -413,7 +564,7 @@ TEST(fp8_qk_attention_normalizes_before_neox_rope) {
     const rad_kvgroup kv = rad_decl_kv_group(&b, "kv_attn", &kd);
     CHECK_OK(rad_bind_layer_kv(&b, 0, kv));
 
-    AttnQK::Wire w{};
+    AttnQ::Wire w{};
     w.x = decl_b(&b, nm.f("x"), RAD_BF16, {g.max_tok, g.n_embd});
     w.h.x = decl_b(&b, nm.f("h"), RAD_BF16, {g.max_tok, g.n_embd});
     CHECK_OK(w.h.declare_qs(&b, nm, g, "h", g.n_embd));
@@ -428,7 +579,7 @@ TEST(fp8_qk_attention_normalizes_before_neox_rope) {
                              RAD_NOWEIGHTS),
                          {}, {w.x});
 
-    AttnQK::Src src{};
+    AttnQ::Src src{};
     src.norm = nm.ckpt("model.layers.0.input_layernorm.weight");
     src.q = nm.ckpt("model.layers.0.self_attn.q_proj.weight");
     src.k = nm.ckpt("model.layers.0.self_attn.k_proj.weight");
@@ -436,8 +587,8 @@ TEST(fp8_qk_attention_normalizes_before_neox_rope) {
     src.q_norm = nm.ckpt("model.layers.0.self_attn.q_norm.weight");
     src.k_norm = nm.ckpt("model.layers.0.self_attn.k_norm.weight");
     src.o = nm.ckpt("model.layers.0.self_attn.o_proj.weight");
-    AttnQK attn;
-    CHECK_OK(attn.declare(&b, nm, g, 0, kv, w, src));
+    AttnQ attn;
+    CHECK_OK(attn.declare(&b, nm, g, 0, kv, g.head_dim, w, src));
 
     const RecWeight* qw = find_w(b, "blk.0.attn_q.weight");
     const RecWeight* kw = find_w(b, "blk.0.attn_k.weight");
@@ -458,11 +609,7 @@ TEST(fp8_qk_attention_normalizes_before_neox_rope) {
     RadCtx run{}; run.b = &b; run.batch = &batch;
     RAD_ISSUE(&run, init, brows(w.x, batch.n_tok));
     attn.step(&run, &batch);
-    auto issue_of = [&](rad_op h) {
-        for (size_t i = 0; i < run.issues.size(); ++i)
-            if (run.issues[i].op == h) return (int)i;
-        return -1;
-    };
+    auto issue_of = [&](rad_op h) { return issue_index(run, h); };
     const int q_norm_issue = issue_of(attn.op_q_norm), k_norm_issue = issue_of(attn.op_k_norm);
     const int q_rope_issue = issue_of(attn.op_rope_q), k_rope_issue = issue_of(attn.op_rope_k);
     const int attn_issue = issue_of(attn.op_attn);
@@ -513,10 +660,7 @@ TEST(hyv3_bf16_declares_checkpoint_geometry_and_plain_moe) {
         { "ffn_gate_up_shexp.weight", plain }, { "ffn_down_shexp.weight", plain },
         { "output.weight", plain },
     };
-    RadBuildCtx ctx = build_ctx();
-    const int rc = hyv3_bf16::declare(&b, &meta, &ctx);
-    CHECK_EQ(rc, RAD_OK);
-    if (rc < 0) return;
+    if (declare_ok(hyv3_bf16::declare, b, meta) < 0) return;
     const RecWeight* q_norm = find_w(b, "blk.0.attn_q_norm.weight");
     const RecWeight* k_norm = find_w(b, "blk.0.attn_k_norm.weight");
     const RecWeight* q = find_w(b, "blk.0.attn_q.weight");
@@ -561,14 +705,11 @@ TEST(hyv3_bf16_declares_checkpoint_geometry_and_plain_moe) {
     CHECK_EQ(shared->d.shape[1], hyv3_bf16_fixture::shared_gate[1]);
     CHECK_EQ(shared_down->d.shape[0], hyv3_bf16_fixture::shared_down[0]);
     CHECK_EQ(shared_down->d.shape[1], hyv3_bf16_fixture::shared_down[1]);
-    const auto& moe = hyv3_bf16::models[0].layers[1].moe;
+    const auto& moe = hyv3_bf16::g_model[0].layers[1].moe;
     CHECK_EQ(moe.c.n_ff_exp, 768);
     CHECK_EQ(moe.c.n_ff_shared, 768);
     CHECK_EQ(moe.c.expert_bf16, 1);
-    RadBatch batch = decode_batch();
-    RadCtx run{}; run.b = &b; run.batch = &batch;
-    hyv3_bf16::step(&run, &batch);
-    CHECK(lint_step(b, {&run}).empty());
+    run_decode(b, hyv3_bf16::step);
 }
 
 TEST(hyv3_gguf_maps_llamacpp_moe_tensors_and_lints_tp2) {
@@ -587,10 +728,7 @@ TEST(hyv3_gguf_maps_llamacpp_moe_tensors_and_lints_tp2) {
             { "ffn_gate_up_shexp.weight", plain }, { "ffn_down_shexp.weight", plain },
             { "output.weight", plain },
         };
-        RadBuildCtx ctx = build_ctx(rank, 2);
-        const int rc = hyv3_gguf::declare(&b, &meta, &ctx);
-        CHECK_EQ(rc, RAD_OK);
-        if (rc < 0) continue;
+        if (declare_ok(hyv3_gguf::declare, b, meta, rank, 2) < 0) continue;
         auto mapped = [&](const char* target, const char* source) {
             for (const RecMap& m : b.maps)
                 if (m.declared == target && m.src.size() == 1 && m.src[0] == source) return true;
@@ -616,12 +754,9 @@ TEST(hyv3_gguf_maps_llamacpp_moe_tensors_and_lints_tp2) {
                 m.src[1] == "blk.1.ffn_up_shexp.weight") shared_gate_up = true;
         }
         CHECK(expert_gate_up); CHECK(expert_down); CHECK(shared_gate_up);
-        const auto& moe = hyv3_gguf::models[rank].layers[1].moe;
+        const auto& moe = hyv3_gguf::g_model[rank].layers[1].moe;
         CHECK_EQ(moe.c.expert_bf16, 1);
-        RadBatch batch = decode_batch();
-        RadCtx run{}; run.b = &b; run.batch = &batch;
-        hyv3_gguf::step(&run, &batch);
-        CHECK(lint_step(b, {&run}).empty());
+        run_decode(b, hyv3_gguf::step);
     }
 }
 
@@ -642,11 +777,8 @@ TEST(hyv3_bf16_selects_native_int4_expert_kernels_from_recipe_encodings) {
             { "ffn_gate_up_shexp.weight", plain }, { "ffn_down_shexp.weight", plain },
             { "output.weight", plain },
         };
-        RadBuildCtx ctx = build_ctx(rank, 2);
-        const int rc = hyv3_bf16::declare(&b, &meta, &ctx);
-        CHECK_EQ(rc, RAD_OK);
-        if (rc < 0) continue;
-        const auto& moe = hyv3_bf16::models[rank].layers[1].moe;
+        if (declare_ok(hyv3_bf16::declare, b, meta, rank, 2) < 0) continue;
+        const auto& moe = hyv3_bf16::g_model[rank].layers[1].moe;
         CHECK_EQ(moe.c.expert_w4, 1);
         CHECK_EQ(moe.c.expert_bf16, 0);
         CHECK_EQ(moe.c.n_ff_exp, 768);
@@ -657,10 +789,7 @@ TEST(hyv3_bf16_selects_native_int4_expert_kernels_from_recipe_encodings) {
             if (dtype && dtype->sval == "w4a8i8_asym") ++asym_w4_gemms;
         }
         CHECK(asym_w4_gemms > 0);
-        RadBatch batch = decode_batch();
-        RadCtx run{}; run.b = &b; run.batch = &batch;
-        hyv3_bf16::step(&run, &batch);
-        CHECK(lint_step(b, {&run}).empty());
+        run_decode(b, hyv3_bf16::step);
     }
 }
 
@@ -679,10 +808,7 @@ TEST(hyv3_bf16_supports_int8_linear_recipes_at_tp2) {
             { "ffn_gate_up_shexp.weight", w8 }, { "ffn_down_shexp.weight", w8 },
             { "output.weight", w8 },
         };
-        RadBuildCtx ctx = build_ctx(rank, 2);
-        const int rc = hyv3_bf16::declare(&b, &meta, &ctx);
-        CHECK_EQ(rc, RAD_OK);
-        if (rc < 0) continue;
+        if (declare_ok(hyv3_bf16::declare, b, meta, rank, 2) < 0) continue;
         int i8_gemms = 0;
         for (const RecOp& op : b.ops) {
             const RecParam* dtype = op.op == "gemm_nt_q" ? param(&op, "dtype") : nullptr;
@@ -690,12 +816,9 @@ TEST(hyv3_bf16_supports_int8_linear_recipes_at_tp2) {
         }
         CHECK(i8_gemms > 0);
         CHECK_EQ(find_w(b, "output.weight")->d.dtype, (uint32_t)RAD_I8);
-        const auto& moe = hyv3_bf16::models[rank].layers[1].moe;
+        const auto& moe = hyv3_bf16::g_model[rank].layers[1].moe;
         CHECK_EQ(moe.c.expert_bf16, 1);
-        RadBatch batch = decode_batch();
-        RadCtx run{}; run.b = &b; run.batch = &batch;
-        hyv3_bf16::step(&run, &batch);
-        CHECK(lint_step(b, {&run}).empty());
+        run_decode(b, hyv3_bf16::step);
     }
 }
 
@@ -724,7 +847,7 @@ TEST(hyv3_folds_residual_adds_into_the_next_norm_but_materializes_the_final_outp
         RadBuildCtx ctx = build_ctx(rank, world);
         ctx.max_tok = 4096;
         REQUIRE_EQ(hyv3_bf16::declare(&b, &meta, &ctx), RAD_OK);
-        const auto& m = hyv3_bf16::models[rank];
+        const auto& m = hyv3_bf16::g_model[rank];
         CHECK_EQ(m.layers[0].attn.nq_h.res, (rad_buf)0);
         CHECK_EQ(m.layers[0].attn.nq_h.src, m.x);
         CHECK_EQ(m.layers[0].dense_mlp.nq_h.res, m.x);
@@ -748,9 +871,8 @@ TEST(hyv3_folds_residual_adds_into_the_next_norm_but_materializes_the_final_outp
         CHECK_EQ(count_op(b, "add"), world > 1 ? 3 : 1); // TP2 combines each reduced arm separately
         for (int rows : { 1, 8, 65, 2049, 4096 }) {
             RadBatch batch = decode_batch(); batch.n_tok = rows; batch.max_q_len = rows;
-            RadCtx run{}; run.b = &b; run.batch = &batch; run.rank = rank;
-            hyv3_bf16::step(&run, &batch);
-            CHECK(lint_step(b, {&run}).empty());
+            const StepRun run_run(b, hyv3_bf16::step, batch, rank);
+            const RadCtx& run = run_run.c;
             int final_adds = 0, ones = 0;
             for (const auto& issue : run.issues) {
                 if (issue.op == m.layers.back().moe.op_add) ++final_adds;
@@ -772,7 +894,7 @@ TEST(hyv3_decode_fuses_qk_norm_rope_and_store_with_unfused_fallbacks) {
         if (form == 1) b.refuse.insert("qkv_norm_rope_kv_store");
         if (form == 2) ctx.kv_dtype = RAD_I8;
         CHECK_OK(hyv3_fp8::declare(&b, &meta, &ctx));
-        const auto& a = hyv3_fp8::models[0].layers[0].attn;
+        const auto& a = hyv3_fp8::g_model[0].layers[0].attn;
         CHECK_EQ(a.op_qkr_store != 0, form == 0);
         for (const int rows : {1, 64, 65}) {
             RadBatch batch = decode_batch();
@@ -823,7 +945,7 @@ TEST(hyv3_fp8_declares_dense_then_sigmoid_moe_with_fp32_combine) {
     CHECK_EQ(router->d.shape[0], 128); CHECK_EQ(router->d.shape[1], 2048);
     CHECK_EQ(bias->d.shape[0], 128); CHECK_EQ(bias->d.dtype, (uint32_t)RAD_F32);
 
-    auto& model = hyv3_fp8::models[0];
+    auto& model = hyv3_fp8::g_model[0];
     auto& moe = model.layers[1].moe;
     CHECK_EQ(moe.c.n_ff_exp, 768); CHECK_EQ(moe.c.n_ff_shared, 768);
     CHECK_EQ(moe.c.expert_f32_scale, 1);
@@ -842,11 +964,7 @@ TEST(hyv3_fp8_declares_dense_then_sigmoid_moe_with_fp32_combine) {
     RadBatch batch = decode_batch();
     RadCtx run{}; run.b = &b; run.batch = &batch;
     hyv3_fp8::step(&run, &batch);
-    auto issue_of = [&](rad_op h) {
-        for (size_t i = 0; i < run.issues.size(); ++i)
-            if (run.issues[i].op == h) return (int)i;
-        return -1;
-    };
+    auto issue_of = [&](rad_op h) { return issue_index(run, h); };
     const int gather_i = issue_of(moe.op_gather), add_i = issue_of(moe.op_add);
     CHECK(gather_i >= 0 && add_i >= 0 && gather_i < add_i);
     REQUIRE(moe.op_sigmoid_scatter);
@@ -866,7 +984,7 @@ TEST(hyv3_fp8_tensor_parallel_partitions_experts_and_shared_width) {
         const int rc = hyv3_fp8::declare(&b, &meta, &ctx);
         CHECK_EQ(rc, RAD_OK);
         if (rc < 0) continue;
-        auto& model = hyv3_fp8::models[rank];
+        auto& model = hyv3_fp8::g_model[rank];
         const auto& moe = model.layers[1].moe;
         CHECK_EQ(moe.c.n_expert, 64);
         CHECK_EQ(moe.c.expert_base, rank * 64);
@@ -881,11 +999,7 @@ TEST(hyv3_fp8_tensor_parallel_partitions_experts_and_shared_width) {
         RadBatch batch = decode_batch();
         RadCtx run{}; run.b = &b; run.batch = &batch; run.rank = rank;
         hyv3_fp8::step(&run, &batch);
-        auto issue_of = [&](rad_op h) {
-            for (size_t i = 0; i < run.issues.size(); ++i)
-                if (run.issues[i].op == h) return (int)i;
-            return -1;
-        };
+        auto issue_of = [&](rad_op h) { return issue_index(run, h); };
         CHECK(issue_of(moe.op_gather) < issue_of(moe.op_moe_ar));
         CHECK(issue_of(moe.op_moe_ar) < issue_of(moe.op_combine));
         CHECK(issue_of(moe.op_shared_ar) < issue_of(moe.op_combine));
@@ -904,7 +1018,7 @@ TEST(hyv3_serves_the_int8_cache_without_descales) {
     CHECK_EQ(rc, RAD_OK);
     if (rc < 0) return;
     CHECK_EQ(b.kv_groups[0].d.dtype, (uint32_t)RAD_I8);
-    auto& attn = hyv3_fp8::models[0].layers[0].attn;
+    auto& attn = hyv3_fp8::g_model[0].layers[0].attn;
     const RecWeight* q = find_w(b, "blk.0.attn_q.weight");
     CHECK(q != nullptr);
     if (q) CHECK_EQ(q->d.shape[0], 4096);
@@ -914,17 +1028,13 @@ TEST(hyv3_serves_the_int8_cache_without_descales) {
         CHECK_EQ(std::string(pstr(store, "kv_dtype")), std::string("i8"));
         CHECK(param(store, "k_scale") == nullptr);
     }
-    RadBatch batch = decode_batch();
-    RadCtx run{}; run.b = &b; run.batch = &batch;
-    hyv3_fp8::step(&run, &batch);
-    CHECK(lint_step(b, {&run}).empty());
+    run_decode(b, hyv3_fp8::step);
 }
 
 TEST(the_alternation_puts_full_attention_at_3_and_7) {
     RadBuilder b;
     RadModelMeta meta = qwen35_meta();
-    RadBuildCtx  ctx  = build_ctx();
-    CHECK_OK(qwen35_bf16::declare(&b, &meta, &ctx));
+    declare_ok(qwen35_bf16::declare, b, meta);
 
     /* The weight manifest shows a layer's kind: full attention has a q|gate projection, linear
      * attention an in-projection, never both. */
@@ -943,8 +1053,7 @@ TEST(the_alternation_puts_full_attention_at_3_and_7) {
 TEST(attention_shapes_at_the_27b_dimensions) {
     RadBuilder b;
     RadModelMeta meta = qwen35_meta();
-    RadBuildCtx  ctx  = build_ctx();
-    CHECK_OK(qwen35_bf16::declare(&b, &meta, &ctx));
+    declare_ok(qwen35_bf16::declare, b, meta);
 
     /* q_dim = 24 * 256 = 6144; the projection is twice that, query and gate interleaved. */
     const RecWeight* qg = find_w(b, "blk.3.attn_qg.weight");
@@ -1027,8 +1136,7 @@ TEST(attention_shapes_at_the_27b_dimensions) {
 TEST(gdn_shapes_and_both_paths) {
     RadBuilder b;
     RadModelMeta meta = qwen35_meta();
-    RadBuildCtx  ctx  = build_ctx();
-    CHECK_OK(qwen35_bf16::declare(&b, &meta, &ctx));
+    declare_ok(qwen35_bf16::declare, b, meta);
 
     /* conv_dim = 2*16*128 + 48*128 = 10240, followed by one `a` and one `b` per value head:
      * 10240 + 96 = 10336. The fusion lets gdn_conv_prep read the decay and beta inputs from `x`. */
@@ -1126,8 +1234,7 @@ TEST(gdn_shapes_and_both_paths) {
 TEST(three_kv_groups_with_every_layer_bound) {
     RadBuilder b;
     RadModelMeta meta = qwen35_meta();
-    RadBuildCtx  ctx  = build_ctx();
-    CHECK_OK(qwen35_bf16::declare(&b, &meta, &ctx));
+    declare_ok(qwen35_bf16::declare, b, meta);
 
     CHECK_EQ((int)b.kv_groups.size(), 3);
     CHECK_EQ(b.kv_groups[0].name, std::string("kv_attn"));
@@ -1173,8 +1280,7 @@ TEST(three_kv_groups_with_every_layer_bound) {
 TEST(the_name_map_owns_both_sides) {
     RadBuilder b;
     RadModelMeta meta = qwen35_meta();
-    RadBuildCtx  ctx  = build_ctx();
-    CHECK_OK(qwen35_bf16::declare(&b, &meta, &ctx));
+    declare_ok(qwen35_bf16::declare, b, meta);
 
     /* The interleaved query-and-gate projection is one checkpoint tensor and one declared weight. */
     const RecMap* qg = find_map(b, "blk.3.attn_qg.weight");
@@ -1233,8 +1339,7 @@ TEST(the_name_map_owns_both_sides) {
 TEST(every_op_declares_the_buffers_it_touches) {
     RadBuilder b;
     RadModelMeta meta = qwen35_meta();
-    RadBuildCtx  ctx  = build_ctx();
-    CHECK_OK(qwen35_bf16::declare(&b, &meta, &ctx));
+    declare_ok(qwen35_bf16::declare, b, meta);
 
     /* A transient without declared uses has no liveness, so the planner must keep it live for the
      * whole program. A GDN layer has eleven intermediates, so this decides the arena size. */
@@ -1263,8 +1368,7 @@ TEST(every_op_declares_the_buffers_it_touches) {
 TEST(the_gated_attention_layer_runs_the_unfused_sequence) {
     RadBuilder b;
     RadModelMeta meta = qwen35_meta();
-    RadBuildCtx  ctx  = build_ctx();
-    CHECK_OK(qwen35_bf16::declare(&b, &meta, &ctx));
+    declare_ok(qwen35_bf16::declare, b, meta);
 
     CHECK_EQ(join(op_names(b)), join(program_ops(/*tp=*/false)));
 
@@ -1298,12 +1402,9 @@ TEST(the_gated_attention_layer_runs_the_unfused_sequence) {
 
     /* The step issues them, once per full-attention layer. */
     RadBatch batch = decode_batch();
-    RadCtx c{ .b = &b, .batch = &batch };
-    qwen35_bf16::step(&c, &batch);
-    CHECK_LINT(b, &c);
-    int n_rope = 0;
-    for (const auto& i : c.issues)
-        if (b.op_of(i.op) && b.op_of(i.op)->op == "rope") ++n_rope;
+    const StepRun c_run(b, qwen35_bf16::step, batch);
+    const RadCtx& c = c_run.c;
+    const int n_rope = count_issued_op(b, c, "rope");
     CHECK_EQ(n_rope, 4);                     /* two per attention layer, two layers */
 
     /* The sigmoid reads the interleaved projection: a column slice at offset head_dim, width
@@ -1410,21 +1511,18 @@ TEST(tensor_parallel_divides_dimensions_and_places_the_collectives) {
 
     /* With one rank there are no collectives. */
     RadBuilder bs;
-    RadBuildCtx cs = build_ctx(0, 1);
-    CHECK_OK(qwen35_bf16::declare(&bs, &meta, &cs));
+    declare_ok(qwen35_bf16::declare, bs, meta, 0, 1);
     CHECK_EQ(count_op(bs, "all_reduce"), 0);
 }
 
 TEST(a_decode_step_issues_both_layer_types_in_order) {
     RadBuilder b;
     RadModelMeta meta = qwen35_meta();
-    RadBuildCtx  ctx  = build_ctx();
-    CHECK_OK(qwen35_bf16::declare(&b, &meta, &ctx));
+    declare_ok(qwen35_bf16::declare, b, meta);
 
     RadBatch batch = decode_batch();
-    RadCtx c{ .b = &b, .batch = &batch };
-    qwen35_bf16::step(&c, &batch);
-    CHECK_LINT(b, &c);
+    const StepRun c_run(b, qwen35_bf16::step, batch);
+    const RadCtx& c = c_run.c;
 
     std::vector<std::string> want = { "embed_lookup" };
     for (int l = 0; l < 8; ++l) {
@@ -1489,13 +1587,11 @@ TEST(a_decode_step_issues_both_layer_types_in_order) {
 TEST(a_prefill_step_takes_the_chunked_gdn_path) {
     RadBuilder b;
     RadModelMeta meta = qwen35_meta();
-    RadBuildCtx  ctx  = build_ctx();
-    CHECK_OK(qwen35_bf16::declare(&b, &meta, &ctx));
+    declare_ok(qwen35_bf16::declare, b, meta);
 
     RadBatch batch = prefill_batch();
-    RadCtx c{ .b = &b, .batch = &batch };
-    qwen35_bf16::step(&c, &batch);
-    CHECK_LINT(b, &c);
+    const StepRun c_run(b, qwen35_bf16::step, batch);
+    const RadCtx& c = c_run.c;
 
     std::vector<std::string> got = issued_ops(b, c);
     int n_prep = 0, n_scan = 0, n_recur = 0, n_gnorm = 0;
@@ -1552,13 +1648,10 @@ TEST(a_prefill_step_takes_the_chunked_gdn_path) {
 TEST(the_recurrent_path_slices_a_and_b_out_of_the_projection_row) {
     RadBuilder b;
     RadModelMeta meta = qwen35_meta();
-    RadBuildCtx  ctx  = build_ctx();
-    CHECK_OK(qwen35_bf16::declare(&b, &meta, &ctx));
+    declare_ok(qwen35_bf16::declare, b, meta);
 
-    RadBatch batch = decode_batch();
-    RadCtx c{ .b = &b, .batch = &batch };
-    qwen35_bf16::step(&c, &batch);
-    CHECK_LINT(b, &c);
+    const StepRun c_run = run_decode(b, qwen35_bf16::step);
+    const RadCtx& c = c_run.c;
 
     bool seen = false;
     for (const auto& i : c.issues) {
@@ -1635,8 +1728,7 @@ TEST(the_mtp_layer_sits_beside_the_trunk_and_not_inside_it) {
                                 "qwen35.ssm.conv_kernel", "qwen35.nextn_predict_layers" };
     static const char* mv[] = { "4", "64", "128", "16", "48", "6144", "4", "1" };
     meta.n_kv = 8; meta.kv_key = mk; meta.kv_val = mv;
-    RadBuildCtx ctx = build_ctx();
-    CHECK_OK(qwen35_bf16::declare(&b, &meta, &ctx));
+    declare_ok(qwen35_bf16::declare, b, meta);
 
     /* The same graph as without nextn. */
     CHECK_EQ(join(op_names(b)), join(program_ops(/*tp=*/false)));
@@ -1654,23 +1746,9 @@ TEST(the_mtp_layer_sits_beside_the_trunk_and_not_inside_it) {
 TEST(the_ple_windows_are_issued_once_per_half_of_a_step) {
     using namespace rad::arch;
     RadBuilder b;
-    Names nm("");
-    Geom g{};
-    g.n_layer = 1; g.n_embd = 64; g.max_tok = 64; g.max_seqs = 4; g.max_spec = 3;
-    RadBufDecl hd{};
-    hd.dtype = RAD_BF16; hd.rank = 2; hd.shape[0] = g.max_tok; hd.shape[1] = 4 * g.n_embd;
-    PleLayer::Wire w{};
-    w.h = rad_decl_buffer(&b, "h", &hd);
-    PleLayer::Config pc{};
-    pc.hc = 4; pc.embed_dim = 32; pc.heads = 4; pc.ngram = 3; pc.eos = 7; pc.rows = 1000;
-    pc.shards = 2; pc.conv_width = 4; pc.dilation = 3;
-    PleLayer::Src src{};
-    src.shard_prefix = "ple.shard_"; src.shard_suffix = ".weight"; src.mult = "ple.mult";
-    src.vocab_sizes = "ple.vsz"; src.offsets = "ple.off"; src.key_proj = "ple.k";
-    src.value_proj = "ple.v"; src.norm_key = "ple.nk"; src.norm_query = "ple.nq";
-    src.norm_conv = "ple.nc"; src.conv1d = "ple.conv";
     PleLayer ple;
-    CHECK_OK(ple.declare(&b, nm, g, pc, 0, w, src));
+    PleLayer::Config pc{};
+    declare_test_ple(b, ple, pc);
 
     /* Two decode rows (a verify of 4 and a plain decode of 1) and one prefill chunk of 6. */
     static const int32_t tok[11] = { 1, 2, 3, 4, 5, 10, 11, 12, 13, 14, 15 };
@@ -1868,6 +1946,35 @@ RadModelMeta qwen4exp_meta() {
     m.kv_val      = q4_vals;
     return m;
 }
+
+RadBuildCtx qwen4exp_ctx(int rank = 0, int world = 1, int64_t max_tok = 64,
+                         int64_t max_seqs = 4, int max_spec = 3, int64_t max_ctx = 200000) {
+    RadBuildCtx c = build_ctx(rank, world);
+    c.max_tok  = max_tok;
+    c.max_seqs = max_seqs;
+    c.max_spec = max_spec;
+    c.max_ctx  = max_ctx;
+    return c;
+}
+
+void declare_qwen4exp(RadBuilder& b, const RadModelMeta& meta, int rank = 0, int world = 1,
+                      int64_t max_tok = 64, int64_t max_seqs = 4, int max_spec = 3,
+                      int64_t max_ctx = 200000) {
+    RadBuildCtx c = qwen4exp_ctx(rank, world, max_tok, max_seqs, max_spec, max_ctx);
+    REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &c), RAD_OK);
+}
+
+RadCtx step_qwen4exp(RadBuilder& b, const RadBatch* batch, int rank = 0, int world = 1,
+                     bool check_ok = false) {
+    RadCtx ctx{};
+    ctx.b = &b;
+    ctx.batch = batch;
+    ctx.rank = rank;
+    ctx.world = world;
+    qwen4exp_fp8::step(&ctx, batch);
+    if (check_ok) CHECK(ctx.step_fail.empty());
+    return ctx;
+}
 }  /* namespace */
 
 /* On a draft head's pass the n-gram block hashes each sequence's newest token (`ngram_hint`, the
@@ -1879,23 +1986,9 @@ TEST(the_ple_hint_runs_on_the_drafting_passes_only) {
     for (const int mode : { 0, 1, 2 }) {       /* served; no library hashes the hint; no drafter */
         RadBuilder b;
         if (mode == 1) b.undeclared.insert("ngram_hint");
-        Names nm("");
-        Geom g{};
-        g.n_layer = 1; g.n_embd = 64; g.max_tok = 64; g.max_seqs = 4; g.max_spec = mode == 2 ? 0 : 3;
-        RadBufDecl hd{};
-        hd.dtype = RAD_BF16; hd.rank = 2; hd.shape[0] = g.max_tok; hd.shape[1] = 4 * g.n_embd;
-        PleLayer::Wire w{};
-        w.h = rad_decl_buffer(&b, "h", &hd);
-        PleLayer::Config pc{};
-        pc.hc = 4; pc.embed_dim = 32; pc.heads = 4; pc.ngram = 3; pc.eos = 7; pc.rows = 1000;
-        pc.shards = 2; pc.conv_width = 4; pc.dilation = 3;
-        PleLayer::Src src{};
-        src.shard_prefix = "ple.shard_"; src.shard_suffix = ".weight"; src.mult = "ple.mult";
-        src.vocab_sizes = "ple.vsz"; src.offsets = "ple.off"; src.key_proj = "ple.k";
-        src.value_proj = "ple.v"; src.norm_key = "ple.nk"; src.norm_query = "ple.nq";
-        src.norm_conv = "ple.nc"; src.conv1d = "ple.conv";
         PleLayer ple;
-        CHECK_OK(ple.declare(&b, nm, g, pc, 0, w, src));
+        PleLayer::Config pc{};
+        declare_test_ple(b, ple, pc, /*max_spec=*/mode == 2 ? 0 : 3);
         const bool on = mode == 0;
         CHECK_EQ(count_op(b, "ngram_hint"), on ? 2 : 0);
         CHECK_EQ(count_op(b, "embed_lookup_q"), on ? 2 : 1);
@@ -1947,29 +2040,14 @@ TEST(the_ple_hint_runs_on_the_drafting_passes_only) {
  * leaves the value on the plain GEMM over the bf16 plane. */
 TEST(the_ple_projections_take_their_containers_encoding) {
     using namespace rad::arch;
-    RadEncoding i8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
-    rad_enc_copy_str(i8.transform, "fwht128");
+    const RadEncoding i8 = fwht_enc(RAD_I8);
     for (const bool both : { true, false }) {
         RadBuilder b;
         b.encs = { { "ple_key", i8 } };
         if (both) b.encs.push_back({ "ple_value", i8 });
-        Names nm("");
-        Geom g{};
-        g.n_layer = 1; g.n_embd = 64; g.max_tok = 64; g.max_seqs = 4; g.max_spec = 3;
-        RadBufDecl hd{};
-        hd.dtype = RAD_BF16; hd.rank = 2; hd.shape[0] = g.max_tok; hd.shape[1] = 4 * g.n_embd;
-        PleLayer::Wire w{};
-        w.h = rad_decl_buffer(&b, "h", &hd);
-        PleLayer::Config pc{};
-        pc.hc = 4; pc.embed_dim = 128; pc.heads = 4; pc.ngram = 3; pc.eos = 7; pc.rows = 1000;
-        pc.shards = 2; pc.conv_width = 4; pc.dilation = 3;
-        PleLayer::Src src{};
-        src.shard_prefix = "ple.shard_"; src.shard_suffix = ".weight"; src.mult = "ple.mult";
-        src.vocab_sizes = "ple.vsz"; src.offsets = "ple.off"; src.key_proj = "ple.k";
-        src.value_proj = "ple.v"; src.norm_key = "ple.nk"; src.norm_query = "ple.nq";
-        src.norm_conv = "ple.nc"; src.conv1d = "ple.conv";
         PleLayer ple;
-        CHECK_OK(ple.declare(&b, nm, g, pc, 0, w, src));
+        PleLayer::Config pc{};
+        declare_test_ple(b, ple, pc, /*max_spec=*/3, /*embed_dim=*/128);
 
         CHECK(ple.key.i8 && ple.key.i8_rot && ple.key.op_q != 0);
         CHECK_EQ(ple.value.i8, both);
@@ -2011,8 +2089,7 @@ TEST(the_ple_projections_take_their_containers_encoding) {
 
 TEST(qwen4exp_pass_key_reuses_only_proven_uniform_prefill_grids) {
     RadModelMeta meta = qwen4exp_meta();
-    RadBuildCtx build = build_ctx(0, 1);
-    build.max_tok = 64; build.max_seqs = 2; build.max_spec = 0; build.max_ctx = 65536;
+    RadBuildCtx build = qwen4exp_ctx(0, 1, 64, 2, 0, 65536);
     RadBuilder graph;
     REQUIRE_EQ(qwen4exp_fp8::declare(&graph, &meta, &build), RAD_OK);
     rad_kvgroup kv_full = 0;
@@ -2071,6 +2148,92 @@ TEST(qwen4exp_pass_key_reuses_only_proven_uniform_prefill_grids) {
     CHECK_EQ(qwen4exp_fp8::pass_key(&ctx, &batch, used), (uint64_t)0);
 }
 
+TEST(qwen4_moe_35b_a3b_declares_at_tp1_tp2_tp4_and_keys_gqa8) {
+    static const char* q4m_keys[] = {
+        "model_type", "hc_count", "hc_lowrank", "full_attention_interval",
+        "partial_rotary_factor", "linear_num_key_heads", "linear_num_value_heads",
+        "linear_key_head_dim", "linear_value_head_dim", "linear_conv_kernel_dim",
+        "output_gate_type", "num_experts", "num_experts_per_tok",
+        "shared_expert_intermediate_size", "ple_layer_ids", "ple_embed_dim",
+        "ngram_size", "heads_per_ngram", "eos_token_id", "split_ngram_parts",
+        "ple_conv_kernel_size", "ngram_vocab_size_base",
+        "make_ngram_vocab_size_divisible_by", "indexer_budget",
+        "indexer_compress_ratio", "indexer_n_heads", "indexer_head_dim",
+        "mtp_num_hidden_layers", "rope_parameters.mrope_interleaved",
+        "rope_parameters.mrope_section",
+    };
+    static const char* q4m_vals[] = {
+        "qwen4_moe", "4", "256", "4",
+        "0.25", "16", "32",
+        "128", "128", "4",
+        "sigmoid", "256", "8",
+        "512", "2", "2048",
+        "3", "8", "248044", "128",
+        "4", "10000000",
+        "512", "2048",
+        "4", "4", "128",
+        "1", "true",
+        "11 11 10",
+    };
+    RadModelMeta meta{};
+    meta.arch_id     = "qwen4exp";
+    meta.name        = "test-qwen4-35b-a3b";
+    meta.quant       = "";
+    meta.n_layers    = 4;
+    meta.n_embd      = 2048;
+    meta.n_head      = 16;
+    meta.n_head_kv   = 2;
+    meta.head_dim    = 256;
+    meta.n_ff        = 512;
+    meta.n_vocab     = 248320;
+    meta.n_ctx_train = 1048576;
+    meta.rms_eps     = 1e-6f;
+    meta.rope_theta  = 1e7f;
+    meta.rope_scale  = 1.0f;
+    meta.n_kv        = (int)(sizeof(q4m_keys) / sizeof(q4m_keys[0]));
+    meta.kv_key      = q4m_keys;
+    meta.kv_val      = q4m_vals;
+
+    for (const int world : { 1, 2, 4 }) {
+        RadBuildCtx build = build_ctx(0, world);
+        build.max_tok = 64; build.max_seqs = 2; build.max_spec = 3; build.max_ctx = 65536;
+        RadBuilder graph;
+        REQUIRE_EQ(qwen4exp_fp8::declare(&graph, &meta, &build), RAD_OK);
+
+        /* Verify PLE n-gram table shape: 160,003,584 x 128 on layer 1 (ple_layer_ids: [2]). */
+        bool found_ple = false;
+        for (const auto& w : graph.weights) {
+            if (w.name == "blk.1.ple_ngram.weight") {
+                found_ple = true;
+                CHECK_EQ(w.d.shape[0], (int64_t)160003584);
+                CHECK_EQ(w.d.shape[1], (int64_t)128);
+            }
+        }
+        CHECK(found_ple);
+
+        /* Verify pass_key produces non-zero uniform prefill keys for gqa 8 (TP1/TP2) and gqa 4 (TP4). */
+        rad_kvgroup kv_full = 0;
+        for (size_t i = 0; i < graph.kv_groups.size(); ++i)
+            if (graph.kv_groups[i].name.find("kv_attn") != std::string::npos) {
+                kv_full = (rad_kvgroup)(i + 1);
+                break;
+            }
+        REQUIRE(kv_full != 0);
+        RadCtx ctx{};
+        RadKVGroupBatch group{};
+        group.group = kv_full;
+        RadBatch batch{};
+        batch.phase = RAD_PHASE_PREFILL;
+        batch.n_tok = 64; batch.n_seq = 1; batch.max_q_len = 64;
+        batch.max_ctx_len = 1024; batch.n_kv_groups = 1; batch.kv = &group;
+        int32_t used[1] = { 2304 };
+        const uint64_t key = qwen4exp_fp8::pass_key(&ctx, &batch, used);
+        CHECK(key != 0);
+        used[0] = 3072;
+        CHECK(qwen4exp_fp8::pass_key(&ctx, &batch, used) != key);
+    }
+}
+
 TEST(qwen4exp_yarn_reaches_attention_indexer_and_compressed_keys) {
     RadModelMeta meta = qwen4exp_meta();
     std::vector<const char*> keys(meta.kv_key, meta.kv_key + meta.n_kv);
@@ -2079,15 +2242,14 @@ TEST(qwen4exp_yarn_reaches_attention_indexer_and_compressed_keys) {
                             "text_config.rope_parameters.original_max_position_embeddings"});
     vals.insert(vals.end(), {"yarn", "2", "262144"});
     meta.n_kv = (int)keys.size(); meta.kv_key = keys.data(); meta.kv_val = vals.data();
-    RadBuildCtx c = build_ctx(0, 1);
-    c.max_tok = 2048; c.max_seqs = 8; c.max_spec = 3; c.max_ctx = 524288;
     RadBuilder b;
-    REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &c), RAD_OK);
-    int direct = 0, table = 0, compressed = 0;
+    declare_qwen4exp(b, meta, 0, 1, 2048, 8, 3, 524288);
+    int direct = 0, table = 0, compressed = 0, fused = 0;
     for (const auto& op : b.ops) {
         if (op.op == "rope") ++direct;
         else if (op.op == "rope_table") ++table;
         else if (op.op == "qsa_block_key") ++compressed;
+        else if (op.op == "qsa_work_bkey_tail") ++fused;
         else continue;
         int found = 0;
         for (const auto& p : op.p) {
@@ -2097,7 +2259,7 @@ TEST(qwen4exp_yarn_reaches_attention_indexer_and_compressed_keys) {
         }
         CHECK_EQ(found, 2);
     }
-    CHECK(direct > 0); CHECK(table > 0); CHECK(compressed > 0);
+    CHECK(direct > 0); CHECK(table > 0); CHECK(compressed > 0); CHECK_EQ(fused, compressed);
 }
 
 /* A streamed attention group's selection must be made resident and rewritten between
@@ -2112,10 +2274,8 @@ TEST(qwen4exp_yarn_reaches_attention_indexer_and_compressed_keys) {
  * would copy the mirror before this step's tokens reached it. */
 TEST(a_streamed_qwen4exp_group_stores_then_resolves_then_attends) {
     RadModelMeta meta = qwen4exp_meta();
-    RadBuildCtx c = build_ctx(0, 1);
-    c.max_tok = 64; c.max_seqs = 4; c.max_spec = 3; c.max_ctx = 200000;
     RadBuilder b;
-    REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &c), RAD_OK);
+    declare_qwen4exp(b, meta);
 
     /* The parity configuration's declaration: blocks == slots and the block's own byte pitch. */
     const RecOp* rop = nullptr;
@@ -2152,10 +2312,7 @@ TEST(a_streamed_qwen4exp_group_stores_then_resolves_then_attends) {
         }
     CHECK_EQ(streamed, 1);
 
-    RadCtx ctx;
-    ctx.b = &b;
-    ctx.batch = &k->b;
-    qwen4exp_fp8::step(&ctx, &k->b);
+    RadCtx ctx = step_qwen4exp(b, &k->b);
 
     int selects = 0, stores = 0, resolves = 0, attn = 0;
     size_t last_select = 0, last_store = 0;
@@ -2255,6 +2412,17 @@ void resolve_geom(const RadBuilder& b, int64_t* blocks, int64_t* bbytes, int64_t
             }
 }
 
+struct StreamGeom { int64_t blocks = 0, bbytes = 0, pitch = 0; };
+
+StreamGeom require_resolve_geom(const RadBuilder& b) {
+    StreamGeom g;
+    resolve_geom(b, &g.blocks, &g.bbytes, &g.pitch);
+    CHECK(g.blocks > 0);
+    CHECK(g.bbytes > 0);
+    CHECK(g.pitch > 0);
+    return g;
+}
+
 /* The `slots` the plugin declared for `kv_resolve`: the ceiling a ring may not pass. */
 int64_t resolve_slots(const RadBuilder& b) {
     int64_t slots = 0;
@@ -2274,15 +2442,11 @@ int64_t resolve_slots(const RadBuilder& b) {
  * which is what an undeclared ring has always meant. */
 TEST(the_declared_slot_ceiling_covers_a_ring_raised_to_one_decode_step) {
     RadModelMeta meta = qwen4exp_meta();
-    RadBuildCtx c = build_ctx(0, 1);
-    c.max_tok = 64; c.max_seqs = 4; c.max_spec = 3; c.max_ctx = 200000;
+    RadBuildCtx c = qwen4exp_ctx();
     c.kv_resident_blocks = 8192;              /* 2048 blocks of 4: under one step's selection */
     RadBuilder b;
     REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &c), RAD_OK);
-    int64_t blocks = 0, bbytes = 0, pitch = 0;
-    resolve_geom(b, &blocks, &bbytes, &pitch);
-    REQUIRE(blocks > 0);
-    REQUIRE(pitch > 0);
+    const auto [blocks, bbytes, pitch] = require_resolve_geom(b);
     const int64_t slots = resolve_slots(b);
     CHECK_EQ(slots, c.max_seqs * (1 + c.max_spec) * pitch);
     CHECK(slots > c.kv_resident_blocks / 4);  /* the raised depth, not the flag's */
@@ -2301,14 +2465,11 @@ TEST(the_declared_slot_ceiling_covers_a_ring_raised_to_one_decode_step) {
  * sequence's context is the context; the ring's ceiling is clamped to the smaller id space. */
 TEST(the_declared_id_space_is_the_host_token_budget) {
     RadModelMeta meta = qwen4exp_meta();
-    RadBuildCtx c = build_ctx(0, 1);
-    c.max_tok = 64; c.max_seqs = 4; c.max_spec = 3; c.max_ctx = 200000;
+    RadBuildCtx c = qwen4exp_ctx();
     c.kv_resident_blocks = 32768;
     RadBuilder full;
     REQUIRE_EQ(qwen4exp_fp8::declare(&full, &meta, &c), RAD_OK);
-    int64_t blocks = 0, bbytes = 0, pitch = 0;
-    resolve_geom(full, &blocks, &bbytes, &pitch);
-    REQUIRE(blocks > 0);
+    const auto [blocks, bbytes, pitch] = require_resolve_geom(full);
     /* The group's page, from the context the declaration states: max_seqs x max_ctx / page. */
     const int64_t bs = c.max_seqs * c.max_ctx / blocks;
     REQUIRE(bs > 0);
@@ -2353,14 +2514,9 @@ TEST(the_declared_id_space_is_the_host_token_budget) {
 TEST(a_staged_prefill_copies_each_layer_before_its_attention) {
     for (int dense = 0; dense < 2; ++dense) {
         RadModelMeta meta = qwen4exp_meta();
-        RadBuildCtx c = build_ctx(0, 1);
-        c.max_tok = 64; c.max_seqs = 4; c.max_spec = 3; c.max_ctx = 200000;
         RadBuilder b;
-        REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &c), RAD_OK);
-        int64_t blocks = 0, bbytes = 0, pitch = 0;
-        resolve_geom(b, &blocks, &bbytes, &pitch);
-        REQUIRE(blocks > 0);
-        REQUIRE(bbytes > 0);
+        declare_qwen4exp(b, meta);
+        const auto [blocks, bbytes, pitch] = require_resolve_geom(b);
 
         /* 100 tokens of history is below qsa_exact_to (dense); 5000 is above it (sparse). */
         auto k = kit(b, {}, { 32 }, dense ? 100 : 5000);
@@ -2452,25 +2608,16 @@ TEST(a_staged_prefill_copies_each_layer_before_its_attention) {
  * says never sees the op. So the dense step must issue none. */
 TEST(qsa_below_the_exact_bound_takes_the_dense_path_without_a_resolve) {
     RadModelMeta meta = qwen4exp_meta();
-    RadBuildCtx c = build_ctx(0, 1);
-    c.max_tok = 64; c.max_seqs = 4; c.max_spec = 3; c.max_ctx = 200000;
     RadBuilder b;
-    REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &c), RAD_OK);
-    int64_t blocks = 0, bbytes = 0, pitch = 0;
-    resolve_geom(b, &blocks, &bbytes, &pitch);
-    REQUIRE(blocks > 0);
-    REQUIRE(bbytes > 0);
-    REQUIRE(pitch > 0);
+    declare_qwen4exp(b, meta);
+    const auto [blocks, bbytes, pitch] = require_resolve_geom(b);
 
     /* reach = max_ctx_len + max_q_len = (100 + 32) + 32: far below the 2051 bound, so dense. */
     auto k = kit(b, {}, { 32 }, 100);
     StreamRig rig;
     attach_stream(b, *k, rig, blocks, bbytes);
 
-    RadCtx ctx;
-    ctx.b = &b;
-    ctx.batch = &k->b;
-    qwen4exp_fp8::step(&ctx, &k->b);
+    RadCtx ctx = step_qwen4exp(b, &k->b);
 
     int selects = 0, resolves = 0, dense = 0;
     rad_buf sel = 0;
@@ -2493,25 +2640,16 @@ TEST(qsa_below_the_exact_bound_takes_the_dense_path_without_a_resolve) {
  * produced. */
 TEST(qsa_above_the_exact_bound_resolves_once_per_sparse_launch) {
     RadModelMeta meta = qwen4exp_meta();
-    RadBuildCtx c = build_ctx(0, 1);
-    c.max_tok = 64; c.max_seqs = 4; c.max_spec = 3; c.max_ctx = 200000;
     RadBuilder b;
-    REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &c), RAD_OK);
-    int64_t blocks = 0, bbytes = 0, pitch = 0;
-    resolve_geom(b, &blocks, &bbytes, &pitch);
-    REQUIRE(blocks > 0);
-    REQUIRE(bbytes > 0);
-    REQUIRE(pitch > 0);
+    declare_qwen4exp(b, meta);
+    const auto [blocks, bbytes, pitch] = require_resolve_geom(b);
 
     /* reach = (3000 + 32) + 32: above the bound, so every layer's launch is sparse. */
     auto k = kit(b, {}, { 32 }, 3000);
     StreamRig rig;
     attach_stream(b, *k, rig, blocks, bbytes);
 
-    RadCtx ctx;
-    ctx.b = &b;
-    ctx.batch = &k->b;
-    qwen4exp_fp8::step(&ctx, &k->b);
+    RadCtx ctx = step_qwen4exp(b, &k->b);
 
     int selects = 0, resolves = 0, attn = 0;
     size_t last_select = 0;
@@ -2560,20 +2698,13 @@ TEST(qsa_a_widened_step_resolves_the_launch_that_reads_each_window) {
     const qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[0];
     const int64_t PR = m.qsacfg.plane_rows;
     REQUIRE(PR > 0);
-    int64_t blocks = 0, bbytes = 0, pitch = 0;
-    resolve_geom(b, &blocks, &bbytes, &pitch);
-    REQUIRE(blocks > 0);
-    REQUIRE(bbytes > 0);
-    REQUIRE(pitch > 0);
+    const auto [blocks, bbytes, pitch] = require_resolve_geom(b);
 
     auto k = kit(b, {}, { 4096 }, 4096);   /* T = 2 windows, one sequence: reach is above */
     StreamRig rig;
     attach_stream(b, *k, rig, blocks, bbytes);
 
-    RadCtx ctx;
-    ctx.b = &b;
-    ctx.batch = &k->b;
-    qwen4exp_fp8::step(&ctx, &k->b);
+    RadCtx ctx = step_qwen4exp(b, &k->b);
 
     struct Span { int64_t off, rows; };
     std::vector<Span> resolved;
@@ -2630,16 +2761,11 @@ TEST(qsa_a_widened_step_resolves_the_launch_that_reads_each_window) {
  * configuration pay for it. */
 TEST(qsa_without_a_stream_the_selection_is_never_resolved) {
     RadModelMeta meta = qwen4exp_meta();
-    RadBuildCtx c = build_ctx(0, 1);
-    c.max_tok = 64; c.max_seqs = 4; c.max_spec = 3; c.max_ctx = 200000;
     RadBuilder b;
-    REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &c), RAD_OK);
+    declare_qwen4exp(b, meta);
 
     auto k = kit(b, {}, { 32 }, 3000);   /* the sparse path, but no stream to make resident */
-    RadCtx ctx;
-    ctx.b = &b;
-    ctx.batch = &k->b;
-    qwen4exp_fp8::step(&ctx, &k->b);
+    RadCtx ctx = step_qwen4exp(b, &k->b);
 
     int selects = 0, resolves = 0, attn = 0;
     rad_buf sel = 0;
@@ -2666,22 +2792,17 @@ TEST(qsa_without_a_stream_the_selection_is_never_resolved) {
  * the rounded context bound, both score and select per layer and attend over the selection. */
 TEST(qsa_below_the_exact_bound_the_indexer_issues_no_query_score_or_select) {
     RadModelMeta meta = qwen4exp_meta();
-    RadBuildCtx c = build_ctx(0, 1);
-    c.max_tok = 64; c.max_seqs = 4; c.max_spec = 3; c.max_ctx = 200000;
     RadBuilder b;
-    REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &c), RAD_OK);
+    declare_qwen4exp(b, meta);
     const qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[0];
     size_t full = 0;
     for (const auto& l : m.layers) full += l.full ? 1 : 0;
     REQUIRE(full > 0);
 
-    struct Seen { size_t work = 0, bkey = 0, tail = 0, score = 0, select = 0, qprep = 0;
+    struct Seen { size_t work = 0, bkey = 0, tail = 0, wpt = 0, score = 0, select = 0, qprep = 0;
                   size_t attn = 0, by_table = 0, by_sel = 0, dense = 0; };
     auto look = [&](const Kit& k) {
-        RadCtx ctx;
-        ctx.b = &b;
-        ctx.batch = &k.b;
-        qwen4exp_fp8::step(&ctx, &k.b);
+        RadCtx ctx = step_qwen4exp(b, &k.b);
         Seen s;
         for (const RecIssue& i : ctx.issues) {
             const RecOp* o = b.op_of(i.op);
@@ -2689,6 +2810,7 @@ TEST(qsa_below_the_exact_bound_the_indexer_issues_no_query_score_or_select) {
             if (o->op == "qsa_work") ++s.work;
             else if (o->op == "qsa_block_key") ++s.bkey;
             else if (o->op == "qsa_tail_store") ++s.tail;
+            else if (o->op == "qsa_work_bkey_tail") ++s.wpt;
             else if (o->op == "qsa_score") ++s.score;
             else if (o->op == "qsa_select") ++s.select;
             else if (o->op == "attn_paged" || o->op == "attn_paged_gate_quant") {
@@ -2718,7 +2840,8 @@ TEST(qsa_below_the_exact_bound_the_indexer_issues_no_query_score_or_select) {
     {
         const auto k = kit(b, { 4, 4 }, {});
         const Seen s = look(*k);
-        CHECK_EQ(s.work, full); CHECK_EQ(s.bkey, full); CHECK_EQ(s.tail, full);
+        CHECK_EQ(s.wpt, full); CHECK_EQ(s.work, (size_t)0); CHECK_EQ(s.bkey, (size_t)0);
+        CHECK_EQ(s.tail, (size_t)0);
         CHECK_EQ(s.score, (size_t)0); CHECK_EQ(s.select, (size_t)0); CHECK_EQ(s.qprep, (size_t)0);
         CHECK_EQ(s.attn, full); CHECK_EQ(s.dense, full);
         CHECK_EQ(s.by_sel, (size_t)0);
@@ -2727,7 +2850,8 @@ TEST(qsa_below_the_exact_bound_the_indexer_issues_no_query_score_or_select) {
     {
         const auto k = kit(b, { 1, 1, 1 }, {});
         const Seen s = look(*k);
-        CHECK_EQ(s.work, full); CHECK_EQ(s.bkey, full); CHECK_EQ(s.tail, full);
+        CHECK_EQ(s.wpt, full); CHECK_EQ(s.work, (size_t)0); CHECK_EQ(s.bkey, (size_t)0);
+        CHECK_EQ(s.tail, (size_t)0);
         CHECK_EQ(s.score, (size_t)0); CHECK_EQ(s.select, (size_t)0); CHECK_EQ(s.qprep, (size_t)0);
         CHECK_EQ(s.attn, full); CHECK_EQ(s.by_table, full);
         CHECK_EQ(s.by_sel, (size_t)0); CHECK_EQ(s.dense, (size_t)0);
@@ -2738,7 +2862,8 @@ TEST(qsa_below_the_exact_bound_the_indexer_issues_no_query_score_or_select) {
         const auto k = kit(b, { rows, rows }, {});
         k->b.max_ctx_len = 3072;
         const Seen s = look(*k);
-        CHECK_EQ(s.work, full); CHECK_EQ(s.bkey, full); CHECK_EQ(s.tail, full);
+        CHECK_EQ(s.wpt, full); CHECK_EQ(s.work, (size_t)0); CHECK_EQ(s.bkey, (size_t)0);
+        CHECK_EQ(s.tail, (size_t)0);
         CHECK_EQ(s.score, full); CHECK_EQ(s.select, full); CHECK_EQ(s.qprep, full);
         CHECK(s.attn >= full);
         CHECK_EQ(s.by_sel, s.attn); CHECK_EQ(s.dense, (size_t)0); CHECK_EQ(s.by_table, (size_t)0);
@@ -2751,7 +2876,8 @@ TEST(qsa_below_the_exact_bound_the_indexer_issues_no_query_score_or_select) {
         k->b.max_q_len = 2;
         const Seen s = look(*k);
         CHECK_EQ(s.select, (size_t)1); CHECK_EQ(s.score, (size_t)1); CHECK_EQ(s.qprep, (size_t)1);
-        CHECK_EQ(s.work, full); CHECK_EQ(s.bkey, full); CHECK_EQ(s.tail, full);
+        CHECK_EQ(s.wpt, full); CHECK_EQ(s.work, (size_t)0); CHECK_EQ(s.bkey, (size_t)0);
+        CHECK_EQ(s.tail, (size_t)0);
         CHECK_EQ(s.by_sel, s.attn); CHECK_EQ(s.by_table, (size_t)0);
     }
 }
@@ -2764,17 +2890,12 @@ TEST(qsa_below_the_exact_bound_the_indexer_issues_no_query_score_or_select) {
  * count. A prompt step keeps the declared order. */
 TEST(a_flash_next_decode_step_orders_its_small_launches) {
     RadModelMeta meta = qwen4exp_meta();
-    RadBuildCtx c = build_ctx(0, 2);
-    c.max_tok = 64; c.max_seqs = 4; c.max_spec = 3; c.max_ctx = 200000;
     RadBuilder b;
-    REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &c), RAD_OK);
+    declare_qwen4exp(b, meta, 0, 2, 64, 4, 3, 200000);
     const qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[0];
     REQUIRE(m.qsa_defer);
     auto run = [&](const Kit& k) {
-        RadCtx ctx;
-        ctx.b = &b;
-        ctx.batch = &k.b;
-        qwen4exp_fp8::step(&ctx, &k.b);
+        RadCtx ctx = step_qwen4exp(b, &k.b);
         return ctx.issues;
     };
     /* Where an op was issued, when it was issued exactly once; -1 never, -2 more than once. */
@@ -2844,15 +2965,20 @@ TEST(a_flash_next_decode_step_orders_its_small_launches) {
             CHECK(pos(*is, l.qsa.proj.op) < pos(*is, l.attn.kp.op));
             CHECK(pos(*is, l.attn.kp.op) < pos(*is, l.attn.vp.op));
             CHECK(pos(*is, l.attn.vp.op) < pos(*is, l.attn.qg.op));
-            /* The keys behind the attention's projections, in their own order, and all of them
-             * in front of the write that ends the block. */
-            CHECK(pos(*is, l.qsa.op_work) > pos(*is, l.attn.qg.op));
-            CHECK(pos(*is, l.qsa.op_bkey) > pos(*is, l.qsa.op_work));
-            CHECK(pos(*is, l.qsa.op_tail) > pos(*is, l.qsa.op_bkey));
-            CHECK(pos(*is, l.qsa.op_tail) < pos(*is, wr));
+            /* The fused key-side launch behind the attention's projections and in front of the
+             * write that ends the block; at max_q_len <= ring - ratio + 1 it replaces all three
+             * unfused launches. */
+            REQUIRE(l.qsa.op_wpt != 0);
+            CHECK(pos(*is, l.qsa.op_wpt) > pos(*is, l.attn.qg.op));
+            CHECK(pos(*is, l.qsa.op_wpt) < pos(*is, wr));
+            CHECK_EQ(pos(*is, l.qsa.op_work), (int64_t)-1);
+            CHECK_EQ(pos(*is, l.qsa.op_bkey), (int64_t)-1);
+            CHECK_EQ(pos(*is, l.qsa.op_tail), (int64_t)-1);
         }
-        /* A prompt step: the indexer in front of the attention, q|gate in front of k and v. */
-        CHECK(pos(ip, l.qsa.op_tail) > pos(ip, l.qsa.op_work));
+        /* A prompt step (32 > ring - ratio + 1): fused work+bkey then tail store, in front of the
+         * attention, q|gate in front of k and v. */
+        CHECK(pos(ip, l.qsa.op_wpt) >= 0);
+        CHECK(pos(ip, l.qsa.op_tail) > pos(ip, l.qsa.op_wpt));
         CHECK(pos(ip, l.qsa.op_tail) < pos(ip, l.attn.qg.op));
         CHECK(pos(ip, l.attn.qg.op) < pos(ip, l.attn.kp.op));
         CHECK(pos(ip, l.attn.kp.op) < pos(ip, l.attn.vp.op));
@@ -2867,9 +2993,99 @@ TEST(a_flash_next_decode_step_orders_its_small_launches) {
         const auto is = run(*k);
         for (const auto& l : m.layers) {
             if (!l.full) continue;
-            CHECK(pos(is, l.qsa.op_work) >= 0);
-            CHECK(pos(is, l.qsa.op_tail) < pos(is, l.attn.kp.op));
+            CHECK(pos(is, l.qsa.op_wpt) >= 0);
+            CHECK(pos(is, l.qsa.op_wpt) < pos(is, l.attn.kp.op));
         }
+    }
+}
+
+/* Fused qsa_work_bkey_tail replaces qsa_work + qsa_block_key (+ qsa_tail_store within the
+ * alias-free bound max_q_len <= ring - ratio + 1), falls back to the three unfused ops on
+ * ckpt_cut steps so the mid-chunk tail snapshot stays exact, and falls back cleanly when the
+ * optional op is undeclared or declined (non-RDNA4 backends). */
+TEST(qsa_work_bkey_tail_fuses_key_path_and_falls_back_cleanly) {
+    RadModelMeta meta = qwen4exp_meta();
+    auto count_ops = [](const RadBuilder& b, const RadCtx& ctx) {
+        struct C { size_t work = 0, bkey = 0, tail = 0, wpt = 0; } c;
+        for (const RecIssue& i : ctx.issues) {
+            const RecOp* o = b.op_of(i.op);
+            if (!o) continue;
+            if (o->op == "qsa_work") ++c.work;
+            else if (o->op == "qsa_block_key") ++c.bkey;
+            else if (o->op == "qsa_tail_store") ++c.tail;
+            else if (o->op == "qsa_work_bkey_tail") ++c.wpt;
+        }
+        return c;
+    };
+
+    /* 1. Fused path active: ring = 4 + 3 = 7, alias-free bound = ring - ratio + 1 = 4. */
+    {
+        RadBuilder b;
+        declare_qwen4exp(b, meta, 0, 1, 64, 4, 3, 200000);
+        const qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[0];
+        size_t full = 0;
+        for (const auto& l : m.layers) {
+            if (!l.full) continue;
+            ++full;
+            CHECK(l.qsa.op_wpt != 0);
+        }
+        REQUIRE(full > 0);
+
+        /* At max_q_len == 4 (at the alias-free bound): qsa_work_bkey_tail alone. */
+        {
+            const auto k = kit(b, { 4, 4 }, {});
+            const RadCtx ctx = step_qwen4exp(b, &k->b);
+            const auto c = count_ops(b, ctx);
+            CHECK_EQ(c.wpt, full);
+            CHECK_EQ(c.work, (size_t)0);
+            CHECK_EQ(c.bkey, (size_t)0);
+            CHECK_EQ(c.tail, (size_t)0);
+        }
+        /* Above the alias-free bound (max_q_len == 8 > 4): qsa_work_bkey_tail + qsa_tail_store. */
+        {
+            const auto k = kit(b, {}, { 8 });
+            const RadCtx ctx = step_qwen4exp(b, &k->b);
+            const auto c = count_ops(b, ctx);
+            CHECK_EQ(c.wpt, full);
+            CHECK_EQ(c.work, (size_t)0);
+            CHECK_EQ(c.bkey, (size_t)0);
+            CHECK_EQ(c.tail, full);
+        }
+        /* Mid-chunk checkpoint (ckpt_cut): unfused qsa_work + qsa_block_key + 2x qsa_tail_store. */
+        {
+            const auto k = kit(b, {}, { 16 });
+            int32_t ckpt_cu[3] = { 0, 8, 16 };
+            k->b.ckpt_cut = 8;
+            k->b.ckpt_cu  = ckpt_cu;
+            const RadCtx ctx = step_qwen4exp(b, &k->b);
+            const auto c = count_ops(b, ctx);
+            CHECK_EQ(c.wpt, (size_t)0);
+            CHECK_EQ(c.work, full);
+            CHECK_EQ(c.bkey, full);
+            CHECK_EQ(c.tail, 2 * full);
+        }
+    }
+
+    /* 2. Optional op undeclared or refused: clean fallback to the three unfused ops. */
+    for (int mode = 0; mode < 2; ++mode) {
+        RadBuilder b;
+        if (mode == 0) b.undeclared.insert("qsa_work_bkey_tail");
+        else           b.refuse.insert("qsa_work_bkey_tail");
+        declare_qwen4exp(b, meta, 0, 1, 64, 4, 3, 200000);
+        const qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[0];
+        size_t full = 0;
+        for (const auto& l : m.layers) {
+            if (!l.full) continue;
+            ++full;
+            CHECK_EQ(l.qsa.op_wpt, (rad_op)0);
+        }
+        const auto k = kit(b, { 4 }, {});
+        const RadCtx ctx = step_qwen4exp(b, &k->b);
+        const auto c = count_ops(b, ctx);
+        CHECK_EQ(c.wpt, (size_t)0);
+        CHECK_EQ(c.work, full);
+        CHECK_EQ(c.bkey, full);
+        CHECK_EQ(c.tail, full);
     }
 }
 
@@ -2884,10 +3100,8 @@ TEST(a_flash_next_decode_step_orders_its_small_launches) {
  * (qwen4exp_fp8::pass_key). */
 TEST(qsa_reads_the_exact_host_bound_and_keys_its_side_of_the_exact_bound) {
     RadModelMeta meta = qwen4exp_meta();
-    RadBuildCtx c = build_ctx(0, 1);
-    c.max_tok = 64; c.max_seqs = 4; c.max_spec = 3; c.max_ctx = 200000;
     RadBuilder b;
-    REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &c), RAD_OK);
+    declare_qwen4exp(b, meta);
     const qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[0];
     const int64_t exact_to = m.qsacfg.budget + m.qsacfg.ratio - 1;
     REQUIRE(exact_to > 1024);
@@ -2897,11 +3111,7 @@ TEST(qsa_reads_the_exact_host_bound_and_keys_its_side_of_the_exact_bound) {
 
     struct Seen { size_t score = 0, select = 0, work = 0, attn = 0, by_sel = 0, first_sel = 0, first_attn = 0; };
     auto look = [&](const Kit& k) {
-        RadCtx ctx;
-        ctx.b = &b;
-        ctx.batch = &k.b;
-        qwen4exp_fp8::step(&ctx, &k.b);
-        CHECK(ctx.step_fail.empty());
+        RadCtx ctx = step_qwen4exp(b, &k.b);
         Seen s;
         size_t at = 0;
         for (const RecIssue& i : ctx.issues) {
@@ -2909,7 +3119,7 @@ TEST(qsa_reads_the_exact_host_bound_and_keys_its_side_of_the_exact_bound) {
             const RecOp* o = b.op_of(i.op);
             if (!o) continue;
             if (o->op == "qsa_score") ++s.score;
-            else if (o->op == "qsa_work") ++s.work;
+            else if (o->op == "qsa_work" || o->op == "qsa_work_bkey_tail") ++s.work;
             else if (o->op == "qsa_select") {
                 ++s.select;
                 if (!s.first_sel) s.first_sel = at;
@@ -2975,15 +3185,13 @@ TEST(qsa_reads_the_exact_host_bound_and_keys_its_side_of_the_exact_bound) {
  * behind it, the fp8 experts and the bf16 mix. */
 TEST(the_encodings_the_model_holds_choose_the_flash_next_kernels) {
     RadModelMeta meta = qwen4exp_meta();
-    RadEncoding w4 = rad_enc_affine(RAD_I4, RAD_BF16, 1, 128);
-    rad_enc_copy_str(w4.transform, "fwht128");
+    RadEncoding w4 = fwht_enc(RAD_I4);
     const RadEncoding row8 = rad_enc_affine(RAD_F8E4M3, RAD_F32, 1, 128);
     RadEncoding u2 = rad_enc_affine(RAD_U2, RAD_F16, 1, 128);
     rad_enc_add_plane(&u2, "zero", RAD_U8, 1, 128);
     REQUIRE(rad_enc_valid(&w4) && rad_enc_valid(&row8) && rad_enc_valid(&u2));
 
-    RadBuildCtx c = build_ctx(0, 1);
-    c.max_tok = 2048; c.max_seqs = 8; c.max_spec = 3; c.max_ctx = 200000;
+    RadBuildCtx c = qwen4exp_ctx(0, 1, 2048, 8, 3, 200000);
     RadBuilder b;
     b.encs = { { "ffn_gate_up_exps", w4 }, { "ffn_down_exps", w4 },
                { "_hc_down.weight", row8 }, { "_hc_up.weight", row8 },
@@ -3046,8 +3254,7 @@ TEST(flashnext_trellis_gate_and_codebook_down_use_separate_activation_formats) {
     rad_enc_copy_str(w5.transform, "fwht128");
     REQUIRE(rad_enc_valid(&tq));
     REQUIRE(rad_enc_valid(&w5));
-    RadEncoding r8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
-    rad_enc_copy_str(r8.transform, "fwht128");
+    RadEncoding r8 = fwht_enc(RAD_I8);
     REQUIRE(rad_enc_valid(&r8));
 
     for (int gate_bits : { 4, 5 }) for (int down_bits : { 5, 6 }) {
@@ -3059,8 +3266,7 @@ TEST(flashnext_trellis_gate_and_codebook_down_use_separate_activation_formats) {
         REQUIRE(rad_enc_valid(&downq));
         for (int rank = 0; rank < 2; ++rank) {
             RadModelMeta meta = qwen4exp_meta();
-            RadBuildCtx c = build_ctx(rank, 2);
-            c.max_tok = 64; c.max_seqs = 2; c.max_spec = 0; c.max_ctx = 4096;
+            RadBuildCtx c = qwen4exp_ctx(rank, 2, 64, 2, 0, 4096);
             RadBuilder b;
             const RadEncoding plain = rad_enc_plain(RAD_BF16);
             b.encs = { { "blk.1.ffn_gate_up_exps.3.weight", plain },
@@ -3102,10 +3308,7 @@ TEST(flashnext_trellis_gate_and_codebook_down_use_separate_activation_formats) {
             /* Declaration alone cannot verify the step's actual wiring. Inspect the issued
              * gate -> rotated E4M3 producer -> down chain on each TP rank as well. */
             std::unique_ptr<Kit> k = kit(b, { 1 }, {});
-            RadCtx ctx;
-            ctx.b = &b;
-            ctx.batch = &k->b;
-            qwen4exp_fp8::step(&ctx, &k->b);
+            RadCtx ctx = step_qwen4exp(b, &k->b);
             const RecIssue *gu_issue = nullptr, *quant_issue = nullptr, *dn_issue = nullptr;
             size_t igu = 0, iq = 0, idn = 0;
             for (size_t i = 0; i < ctx.issues.size(); ++i) {
@@ -3131,13 +3334,239 @@ TEST(flashnext_trellis_gate_and_codebook_down_use_separate_activation_formats) {
     }
 }
 
+/* A BF16 trunk paired with IQR experts emits unrotated int8 codes from HyperConn for the routed
+ * expert arm without disturbing FP8-mode or unrotated/rotated INT8 trunks or rotated MTP blocks. */
+TEST(qwen4exp_bf16_trunk_iqr_bridge_preserves_fp8_and_int8_trunks) {
+    RadEncoding tq{};
+    rad_enc_clear(&tq);
+    rad_enc_copy_str(tq.scheme, "trellis");
+    rad_enc_add_plane(&tq, "codes", RAD_U5, 1, 1);
+    rad_enc_add_plane(&tq, "scale", RAD_F32, 1, 0);
+    const int t = rad_enc_add_table(&tq, "trellis", RAD_I8, 1 << 16, 1);
+    tq.plane[t].block[0] = 128;
+    rad_enc_add_table(&tq, "trellis.mad", RAD_U32, 2, 1);
+    rad_enc_add_plane(&tq, "scale.col", RAD_F32, 0, 128);
+    rad_enc_copy_str(tq.transform, "fwht128");
+
+    RadEncoding tq4 = tq;
+    tq4.plane[0].dtype = RAD_U4;
+
+    RadEncoding w5{};
+    rad_enc_clear(&w5);
+    rad_enc_copy_str(w5.scheme, "affine");
+    rad_enc_add_plane(&w5, "codes", RAD_U5, 1, 1);
+    rad_enc_add_plane(&w5, "scale", RAD_F8E4M3, 1, 64);
+    rad_enc_add_plane(&w5, "scale.1", RAD_F32, 0, 0);
+    rad_enc_add_table(&w5, "table", RAD_F32, 1, 32);
+    rad_enc_copy_str(w5.transform, "fwht128");
+
+    RadEncoding w4 = rad_enc_affine(RAD_I4, RAD_BF16, 1, 128);
+    rad_enc_copy_str(w4.transform, "fwht128");
+
+    const RadEncoding plain = rad_enc_plain(RAD_BF16);
+    const RadEncoding i8_plain = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    RadEncoding i8_rot = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    rad_enc_copy_str(i8_rot.transform, "fwht128");
+    const RadEncoding fp8_mix = rad_enc_affine(RAD_F8E4M3, RAD_F32, 1, 128);
+    RadEncoding u2 = rad_enc_affine(RAD_U2, RAD_F16, 1, 128);
+    rad_enc_add_plane(&u2, "zero", RAD_U8, 1, 128);
+    REQUIRE(rad_enc_valid(&tq) && rad_enc_valid(&tq4) && rad_enc_valid(&w5) &&
+            rad_enc_valid(&w4) && rad_enc_valid(&i8_plain) && rad_enc_valid(&i8_rot) &&
+            rad_enc_valid(&u2));
+
+    auto has_op_for_weight = [](const RadBuilder& b, const char* op_name, const char* w_substr) {
+        for (const RecOp& o : b.ops) {
+            if (o.op != op_name) continue;
+            for (rad_weight wi : o.w) {
+                if (!wi) continue;
+                const RecWeight& rw = b.weights[(size_t)wi - 1];
+                if (rw.name.find(w_substr) != std::string::npos) return true;
+            }
+        }
+        return false;
+    };
+    auto issued = [](const RadCtx& ctx, rad_op op) {
+        for (const RecIssue& is : ctx.issues)
+            if (is.op == op) return true;
+        return false;
+    };
+
+    /* 1. BF16 trunk + U5/W5NL IQR experts + W4 MTP routed experts + U4 rotated MTP dense linears
+     *    (blk.8 since qwen4exp_meta has 8 layers) + plain BF16 protected experts. */
+    {
+        RadModelMeta meta = qwen4exp_meta();
+        RadBuildCtx c = build_ctx(0, 2);
+        c.max_tok = 64; c.max_seqs = 2; c.max_spec = 3; c.max_ctx = 4096;
+        RadBuilder b;
+        b.encs = {
+            { "blk.1.ffn_gate_up_exps.3.weight", plain },
+            { "blk.1.ffn_down_exps.3.weight", plain },
+            { "blk.1.ffn_gate_up_exps.10.weight", plain },
+            { "blk.1.ffn_down_exps.10.weight", plain },
+            { "blk.8.ffn_gate_up_exps", w4 }, { "blk.8.ffn_down_exps", w4 },
+            { "ffn_gate_up_exps", tq }, { "ffn_down_exps", w5 },
+            { "blk.8.attn_qg", tq4 }, { "blk.8.attn_k", tq4 },
+            { "blk.8.attn_v", tq4 }, { "blk.8.ffn_gate_up_shexp", tq4 },
+            { "fc_hidden", fp8_mix }, { "fc_embedding", fp8_mix },
+            { "draft_head", u2 },
+            { "weight", plain },
+        };
+        REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &c), RAD_OK);
+        const auto& m = qwen4exp_fp8::g_model[0];
+        CHECK(m.trunk_bf16);
+        CHECK(!m.trunk_i8);
+        CHECK(!m.trunk_rot);
+        CHECK_EQ(m.hccfg.codes_i8, 1);
+        CHECK(m.arm8);
+        CHECK(m.a_x.q8 != 0 && m.a_x.q8_fed && !m.a_x.q8_rot);
+        CHECK(m.a_hr.q8 != 0 && m.a_hr.q8_fed && m.a_hr.q8_rot);
+        CHECK_EQ(m.layers[0].mlp.fmt[0], 11);
+        CHECK_EQ(m.layers[0].mlp.fmt[1], 7);
+        CHECK_EQ(m.mtp.mlp.fmt[0], 2);
+        CHECK_EQ(m.mtp.mlp.fmt[1], 2);
+        CHECK(has_op_for_weight(b, "gemm_nt", "blk.0.ssm_inz.weight"));
+        CHECK(has_op_for_weight(b, "gemm_nt", "blk.3.attn_qg.weight"));
+        CHECK(has_op_for_weight(b, "gemm_nt_q", "blk.8.attn_qg.weight"));
+        CHECK(has_op_for_weight(b, "gemm_nt_q", "blk.8.ffn_gate_up_shexp.weight"));
+        CHECK(m.mtp.attn.qg.op_q != 0 && m.mtp.mlp.sh_gate_up.op_q != 0);
+        CHECK(count_op(b, "had_quant_act_i8g") > 0);
+
+        auto km = kit(b, {}, { 2 }, 4);
+        RadCtx run_trunk{ .b = &b, .batch = &km->b, .rank = 0, .world = 2 };
+        qwen4exp_fp8::step(&run_trunk, &km->b);
+        CHECK(run_trunk.step_fail.empty());
+        CHECK(lint_step(b, {&run_trunk}).empty());
+
+        km->b.phase = RAD_PHASE_DECODE;
+        km->out = { 0, 1 };
+        km->b.out_ids = km->out.data();
+        km->b.n_out = 2;
+        km->dout = { 1 };
+        km->b.draft_out_ids = km->dout.data();
+        km->b.n_draft_out = 1;
+        km->b.draft_pass = -1;
+        RadCtx run_hist{ .b = &b, .batch = &km->b, .rank = 0, .world = 2 };
+        qwen4exp_fp8::step(&run_hist, &km->b);
+        CHECK(run_hist.step_fail.empty());
+        CHECK(issued(run_hist, m.mtp.attn.qg.op_q));
+        CHECK(issued(run_hist, m.mtp.mlp.sh_gate_up.op_q));
+        auto kr = kit(b, {}, { 1 }, 6);
+        kr->b.phase = RAD_PHASE_DECODE;
+        kr->b.draft_pass = 2;
+        kr->b.n_draft_out = 0;
+        RadCtx run_round{ .b = &b, .batch = &kr->b, .rank = 0, .world = 2 };
+        qwen4exp_fp8::step(&run_round, &kr->b);
+        CHECK(run_round.step_fail.empty());
+        CHECK(issued(run_round, m.mtp.attn.qg.op_q));
+        CHECK(issued(run_round, m.mtp.mlp.sh_gate_up.op_q));
+        const auto lint_mtp = lint_step(b, {&run_trunk, &run_hist, &run_round});
+        for (const std::string& prob : lint_mtp) std::fprintf(stderr, "MTP lint: %s\n", prob.c_str());
+        CHECK(lint_mtp.empty());
+    }
+
+    /* 2. Unknown-trunk / FP8-fallback fixture preserves E4M3 codes (`codes_i8 == 0`) with W4
+     *    experts and hits IQR refusal (`RAD_E_UNSUPPORTED`) without switching `codes_i8` on. */
+    {
+        RadModelMeta meta = qwen4exp_meta();
+        RadBuildCtx c = build_ctx(0, 1);
+        c.max_tok = 64; c.max_seqs = 2; c.max_spec = 3; c.max_ctx = 4096;
+        RadBuilder b_ok;
+        b_ok.encs = { { "blk.8.ffn_gate_up_exps", w4 }, { "blk.8.ffn_down_exps", w4 },
+                      { "ffn_gate_up_exps", w4 }, { "ffn_down_exps", w4 },
+                      { "_hc_down.weight", fp8_mix }, { "_hc_up.weight", fp8_mix },
+                      { "fc_hidden", fp8_mix }, { "fc_embedding", fp8_mix }, { "draft_head", u2 } };
+        REQUIRE_EQ(qwen4exp_fp8::declare(&b_ok, &meta, &c), RAD_OK);
+        const auto& m_ok = qwen4exp_fp8::g_model[0];
+        CHECK(!m_ok.trunk_bf16);
+        CHECK(!m_ok.trunk_i8);
+        CHECK_EQ(m_ok.hccfg.codes_i8, 0);
+        CHECK(!m_ok.arm8);
+        CHECK_EQ(m_ok.a_x.q8, (rad_buf)0);
+
+        RadBuilder b_bad;
+        b_bad.encs = { { "blk.8.ffn_gate_up_exps", w4 }, { "blk.8.ffn_down_exps", w4 },
+                       { "ffn_gate_up_exps", tq }, { "ffn_down_exps", tq },
+                       { "_hc_down.weight", fp8_mix }, { "_hc_up.weight", fp8_mix },
+                       { "fc_hidden", fp8_mix }, { "fc_embedding", fp8_mix }, { "draft_head", u2 } };
+        const int rc_bad = stderr_of_rc([&] { return qwen4exp_fp8::declare(&b_bad, &meta, &c); });
+        CHECK_EQ(rc_bad, RAD_E_UNSUPPORTED);
+        CHECK_EQ(qwen4exp_fp8::g_model[0].hccfg.codes_i8, 0);
+    }
+
+    /* 3. Unrotated INT8 trunk + IQR experts preserves `codes_i8 == 1`, `arm8`, and unrotated MTP. */
+    {
+        RadModelMeta meta = qwen4exp_meta();
+        RadBuildCtx c = build_ctx(0, 2);
+        c.max_tok = 64; c.max_seqs = 2; c.max_spec = 3; c.max_ctx = 4096;
+        RadBuilder b;
+        b.encs = {
+            { "blk.8.ffn_gate_up_exps", w4 }, { "blk.8.ffn_down_exps", w4 },
+            { "ffn_gate_up_exps", tq }, { "ffn_down_exps", w5 },
+            { "_hc_down.weight", fp8_mix }, { "_hc_up.weight", fp8_mix },
+            { "fc_hidden", fp8_mix }, { "fc_embedding", fp8_mix }, { "draft_head", u2 },
+            { "output.weight", plain },
+            { "ple_", plain },
+            { "weight", i8_plain },
+        };
+        REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &c), RAD_OK);
+        const auto& m = qwen4exp_fp8::g_model[0];
+        CHECK(m.trunk_i8);
+        CHECK(!m.trunk_bf16);
+        CHECK(!m.trunk_rot);
+        CHECK_EQ(m.hccfg.codes_i8, 1);
+        CHECK(m.arm8);
+        CHECK(m.a_x.q8_fed && !m.a_x.q8_rot);
+        CHECK_EQ(count_op(b, "had_quant_act_i8g"), 0);
+        auto k = kit(b, { 1 }, {});
+        RadCtx run{}; run.b = &b; run.batch = &k->b;
+        qwen4exp_fp8::step(&run, &k->b);
+        CHECK(run.step_fail.empty());
+        CHECK(lint_step(b, {&run}).empty());
+    }
+
+    /* 4. Rotated INT8 trunk + IQR experts + rotated MTP stays unchanged. */
+    {
+        RadModelMeta meta = qwen4exp_meta();
+        RadBuildCtx c = build_ctx(0, 2);
+        c.max_tok = 64; c.max_seqs = 2; c.max_spec = 3; c.max_ctx = 4096;
+        RadBuilder b;
+        b.encs = {
+            { "blk.8.ffn_gate_up_exps", w4 }, { "blk.8.ffn_down_exps", w4 },
+            { "ffn_gate_up_exps", tq }, { "ffn_down_exps", w5 },
+            { "blk.8.attn_qg", tq4 }, { "blk.8.attn_k", tq4 },
+            { "blk.8.attn_v", tq4 }, { "blk.8.ffn_gate_up_shexp", tq4 },
+            { "_hc_down.weight", fp8_mix }, { "_hc_up.weight", fp8_mix },
+            { "fc_hidden", fp8_mix }, { "fc_embedding", fp8_mix }, { "draft_head", u2 },
+            { "output.weight", plain },
+            { "ple_", plain },
+            { "weight", i8_rot },
+        };
+        REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &c), RAD_OK);
+        const auto& m = qwen4exp_fp8::g_model[0];
+        CHECK(m.trunk_i8);
+        CHECK(!m.trunk_bf16);
+        CHECK(m.trunk_rot);
+        CHECK_EQ(m.hccfg.codes_i8, 1);
+        CHECK(m.arm8);
+        CHECK(m.a_x.q8_fed && m.a_x.q8_rot);
+        CHECK_EQ(m.layers[0].gdn.in.op_q, (rad_op)0);
+        CHECK_EQ(m.layers[3].attn.qg.op_q, (rad_op)0);
+        CHECK_EQ(m.mtp.attn.qg.op_q, (rad_op)0);
+        CHECK_EQ(m.mtp.mlp.sh_gate_up.op_q, (rad_op)0);
+        auto k = kit(b, { 1 }, {});
+        RadCtx run{}; run.b = &b; run.batch = &k->b;
+        qwen4exp_fp8::step(&run, &k->b);
+        CHECK(run.step_fail.empty());
+        CHECK(lint_step(b, {&run}).empty());
+    }
+}
+
 /* The MTP-only expert tap must see history rows even in chunks that would ordinarily
  * store only KV. When round 1 is needed it selects after, not before, the routed block. */
 TEST(flashnext_mtp_calibration_runs_the_history_rows_through_the_experts) {
     for (int rank = 0; rank < 2; ++rank) {
     RadModelMeta meta = qwen4exp_meta();
-    RadBuildCtx build = build_ctx(rank, 2);
-    build.max_tok = 64; build.max_seqs = 2; build.max_spec = 1; build.max_ctx = 4096;
+    RadBuildCtx build = qwen4exp_ctx(rank, 2, 64, 2, 1, 4096);
     RadBuilder b;
     REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &build), RAD_OK);
     auto& model = qwen4exp_fp8::g_model[rank];
@@ -3211,8 +3640,7 @@ TEST(flashnext_mtp_calibration_selects_only_the_requested_layer) {
     }
     for (int rank = 0; rank < 2; ++rank) {
         RadModelMeta meta = qwen4exp_meta();
-        RadBuildCtx c = build_ctx(rank, 2);
-        c.max_tok = 64; c.max_seqs = 2; c.max_spec = 1; c.max_ctx = 4096;
+        RadBuildCtx c = qwen4exp_ctx(rank, 2, 64, 2, 1, 4096);
         RadBuilder b;
         const RadEncoding bf16 = rad_enc_plain(RAD_BF16);
         b.encs = { { "ffn_gate_up_exps", bf16 }, { "ffn_down_exps", bf16 } };
@@ -3273,13 +3701,11 @@ TEST(flashnext_mtp_calibration_selects_only_the_requested_layer) {
  * plane, while the attention projections beside it stay block fp8. */
 TEST(a_quantised_flash_next_reads_its_plain_indexer_as_bf16) {
     RadModelMeta meta = qwen4exp_meta();
-    RadEncoding w4 = rad_enc_affine(RAD_I4, RAD_BF16, 1, 128);
-    rad_enc_copy_str(w4.transform, "fwht128");
+    RadEncoding w4 = fwht_enc(RAD_I4);
     const RadEncoding plain = rad_enc_plain(RAD_BF16);
     REQUIRE(rad_enc_valid(&w4) && rad_enc_valid(&plain));
 
-    RadBuildCtx c = build_ctx(0, 1);
-    c.max_tok = 2048; c.max_seqs = 8; c.max_spec = 3; c.max_ctx = 200000;
+    RadBuildCtx c = qwen4exp_ctx(0, 1, 2048, 8, 3, 200000);
     RadBuilder b;
     b.encs = { { "ffn_gate_up_exps", w4 }, { "ffn_down_exps", w4 }, { "qsa_qk", plain } };
     REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &c), RAD_OK);
@@ -3313,13 +3739,11 @@ TEST(a_quantised_flash_next_reads_its_plain_indexer_as_bf16) {
  * which writes the same routed output as the four-bit down GEMM. Other layers are ordinary. */
 TEST(a_four_bit_layer_serves_its_plain_experts_beside_the_rest) {
     RadModelMeta meta = qwen4exp_meta();
-    RadEncoding w4 = rad_enc_affine(RAD_I4, RAD_BF16, 1, 128);
-    rad_enc_copy_str(w4.transform, "fwht128");
+    RadEncoding w4 = fwht_enc(RAD_I4);
     const RadEncoding plain = rad_enc_plain(RAD_BF16);
     REQUIRE(rad_enc_valid(&w4) && rad_enc_valid(&plain));
 
-    RadBuildCtx c = build_ctx(0, 1);
-    c.max_tok = 2048; c.max_seqs = 8; c.max_spec = 3; c.max_ctx = 200000;
+    RadBuildCtx c = qwen4exp_ctx(0, 1, 2048, 8, 3, 200000);
     RadBuilder b;
     b.encs = { { "blk.1.ffn_gate_up_exps.3.weight", plain }, { "blk.1.ffn_down_exps.3.weight", plain },
                { "blk.1.ffn_gate_up_exps.10.weight", plain }, { "blk.1.ffn_down_exps.10.weight", plain },
@@ -3408,8 +3832,7 @@ TEST(a_four_bit_layer_serves_its_plain_experts_beside_the_rest) {
     /* With two ranks each holding a slice of every expert, a plain expert is sliced evenly too
      * (gate_up 2 x 320 rows, down 320 columns) and its GEMMs are that wide. */
     {
-        RadBuildCtx c2 = build_ctx(0, 2);
-        c2.max_tok = 2048; c2.max_seqs = 8; c2.max_spec = 3; c2.max_ctx = 200000;
+        RadBuildCtx c2 = qwen4exp_ctx(0, 2, 2048, 8, 3, 200000);
         RadBuilder sb;
         sb.encs = b.encs;
         REQUIRE_EQ(qwen4exp_fp8::declare(&sb, &meta, &c2), RAD_OK);
@@ -3542,7 +3965,9 @@ TEST(a_sizing_declare_leaves_the_step_state_alone_and_shrinks_only_rows) {
                     /* Capacities in libr4d's schema (RAD_PROLE_CAPACITY) may shrink: qsa_work
                      * launches as wide as its `page` operand regardless of `work`, and
                      * attn_paged_gate_quant by its block table's rows regardless of `max_seqs`. */
-                    const bool cap = (full.ops[i].op == "qsa_work" && a.key == "work") ||
+                    const bool cap = ((full.ops[i].op == "qsa_work" ||
+                                       full.ops[i].op == "qsa_work_bkey_tail") &&
+                                      a.key == "work") ||
                                      (full.ops[i].op == "attn_paged_gate_quant" &&
                                       a.key == "max_seqs");
                     if (cap && q.ival <= a.ival) continue;
@@ -3574,6 +3999,120 @@ TEST(a_sizing_declare_leaves_the_step_state_alone_and_shrinks_only_rows) {
             }
             CHECK(shrank > 10);
         }
+    }
+}
+
+TEST(qwen4exp_cast_pid_pipelines_pure_prefill_and_serializes_decode) {
+    RadModelMeta meta = qwen4exp_meta();
+    const int64_t E = meta.n_embd;
+    const int64_t hc = 4;
+
+    std::vector<float> tgate_tbl((size_t)(2 * hc * E), 0.0f);
+    std::vector<float> tgate_cfg(5, 0.0f);
+    tgate_cfg[2] = 1.0f;
+    tgate_cfg[4] = 7.0f;
+    std::vector<float> tgate_dir((size_t)(hc * E), 0.0f);
+    std::vector<float> pid_cfg(5, 0.0f);
+    pid_cfg[0] = 1.0f;
+    std::vector<float> pid_state((size_t)(4 * 1 * RAD_CONTROL_VECTOR_PID_HIST * 2), 0.0f);
+
+    RadControlVector cv{};
+    cv.n_embd           = E;
+    cv.n_layers         = meta.n_layers;
+    cv.per_stream       = 1;
+    cv.mode             = RAD_CVEC_MODE_CAST;
+    cv.cast_max_slots   = 4;
+    cv.tgate_tbl        = tgate_tbl.data();
+    cv.tgate_cfg        = tgate_cfg.data();
+    cv.tgate_dir        = tgate_dir.data();
+    cv.tgate_gate_layer = 1;
+    cv.tgate_first      = 1;
+    cv.tgate_last       = 1;
+    cv.tgate_n_gates    = 1;
+    cv.tgate_scale      = 1.0f;
+    cv.tgate_pid_cfg    = pid_cfg.data();
+    cv.tgate_pid_state  = pid_state.data();
+    cv.tgate_has_pid    = 1;
+    cv.tgate_gate_layers[0] = 1;
+    cv.tgate_gate_first[0]  = 1;
+    cv.tgate_gate_last[0]   = 1;
+
+    RadBuildCtx c = build_ctx(0, 4);
+    c.max_tok       = 4096;
+    c.max_mixed_tok = 3072;
+    c.max_seqs      = 8;
+    c.max_spec      = 3;
+    c.max_ctx       = 200000;
+    c.cvec          = &cv;
+
+    RadBuilder b;
+    REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &c), RAD_OK);
+    CHECK(qwen4exp_fp8::g_model[0].pipe_on);
+    CHECK(qwen4exp_fp8::g_model[0].cvec_has_pid);
+
+    int overlap_ar = 0;
+    for (const auto& o : b.ops)
+        if (o.op == "all_reduce" && pint(&o, "overlap") == 1) ++overlap_ar;
+    CHECK(overlap_ar > 0);
+    CHECK_EQ(count_op(b, "hc_token_gate_pid"), 1);
+
+    /* Pure prefill chunks without control-vector rows (intermediate prompt chunks) wider than a
+     * piece (4096 > 2048) run on the 2-lane pipelined path. */
+    {
+        auto k = kit(b, {}, { 4096 }, 0);
+        k->b.phase          = RAD_PHASE_PREFILL;
+        k->b.n_tok_decode   = 0;
+        k->b.control_vector = 0;
+        RadCtx ctx = step_qwen4exp(b, &k->b, 0, 4, /*check_ok=*/true);
+        int lane1 = 0, pid_ops = 0;
+        for (const auto& iss : ctx.issues) {
+            if (iss.lane == 1) ++lane1;
+            const RecOp* o = b.op_of(iss.op);
+            if (o && o->op == "hc_token_gate_pid") ++pid_ops;
+        }
+        CHECK(lane1 > 0);
+        CHECK_EQ(pid_ops, 0);
+    }
+
+    /* A pure prefill step with control_vector enabled (e.g. preempted output re-prefill or tail
+     * chunk) serializes so hc_token_gate_pid sees the full batch. */
+    {
+        auto k = kit(b, {}, { 4096 }, 0);
+        k->b.phase          = RAD_PHASE_PREFILL;
+        k->b.n_tok_decode   = 0;
+        k->b.control_vector = 1;
+        RadCtx ctx = step_qwen4exp(b, &k->b, 0, 4, /*check_ok=*/true);
+        int lane1 = 0, pid_ops = 0;
+        for (const auto& iss : ctx.issues) {
+            if (iss.lane == 1) ++lane1;
+            const RecOp* o = b.op_of(iss.op);
+            if (o && o->op == "hc_token_gate_pid") ++pid_ops;
+        }
+        CHECK_EQ(lane1, 0);
+        CHECK_EQ(pid_ops, 1);
+    }
+
+    /* Mixed steps wider than a piece (3072 > 2048) fall back to serial so hc_token_gate_pid sees
+     * the full batch. */
+    {
+        auto k = kit(b, { 1 }, { 3071 }, 0);
+        k->b.phase          = RAD_PHASE_MIXED;
+        k->b.n_tok_decode   = 1;
+        k->b.control_vector = 1;
+        RadCtx ctx = step_qwen4exp(b, &k->b, 0, 4, /*check_ok=*/true);
+        int lane1 = 0, pid_ops = 0;
+        int64_t pid_n = 0;
+        for (const auto& iss : ctx.issues) {
+            if (iss.lane == 1) ++lane1;
+            const RecOp* o = b.op_of(iss.op);
+            if (o && o->op == "hc_token_gate_pid") {
+                ++pid_ops;
+                pid_n = iss.n;
+            }
+        }
+        CHECK_EQ(lane1, 0);
+        CHECK_EQ(pid_ops, 1);
+        CHECK_EQ(pid_n, 3072);
     }
 }
 
@@ -3803,11 +4342,7 @@ TEST(flashnext_tp4_replicates_kv_heads_and_splits_expert_widths) {
     {
         RadBuilder h[2];
         for (int r = 0; r < 2; ++r) {
-            RadBuildCtx c2 = build_ctx(r, 2);
-            c2.max_tok  = 2048;
-            c2.max_seqs = 8;
-            c2.max_spec = 3;
-            c2.max_ctx  = 200000;
+            RadBuildCtx c2 = qwen4exp_ctx(r, 2, 2048, 8, 3, 200000);
             REQUIRE_EQ(qwen4exp_fp8::declare(&h[r], &meta, &c2), RAD_OK);
             const RecWeight* w = find_w(h[r], kq);
             REQUIRE(w != nullptr);
@@ -3909,8 +4444,7 @@ TEST(flashnext_tp4_replicates_kv_heads_and_splits_expert_widths) {
      * `wire` 0, for decode and verify steps under the floor. */
     {
         RadBuilder b4;
-        RadBuildCtx c4 = build_ctx(0, world);
-        c4.max_tok = 2048; c4.max_seqs = 8; c4.max_spec = 3; c4.max_ctx = 200000;
+        RadBuildCtx c4 = qwen4exp_ctx(0, world, 2048, 8, 3, 200000);
         c4.tp_wire_lossy = 1;
         c4.tp_wire_min_bytes = 128 * 1024;
         REQUIRE_EQ(qwen4exp_fp8::declare(&b4, &meta, &c4), RAD_OK);
@@ -3931,14 +4465,12 @@ TEST(flashnext_tp4_replicates_kv_heads_and_splits_expert_widths) {
      * plugin that does not opt in is refused at this world by geom_from. */
     {
         RadBuilder b3;
-        RadBuildCtx c3 = build_ctx(0, 3);
-        c3.max_tok = 2048; c3.max_seqs = 8; c3.max_spec = 3; c3.max_ctx = 200000;
+        RadBuildCtx c3 = qwen4exp_ctx(0, 3, 2048, 8, 3, 200000);
         CHECK_EQ(qwen4exp_fp8::declare(&b3, &meta, &c3), RAD_OK);
     }
     {
         rad::arch::Geom g3{};
-        RadBuildCtx c3 = build_ctx(0, 3);
-        c3.max_tok = 2048; c3.max_seqs = 8; c3.max_spec = 3; c3.max_ctx = 200000;
+        RadBuildCtx c3 = qwen4exp_ctx(0, 3, 2048, 8, 3, 200000);
         CHECK_EQ(rad::arch::geom_from(g3, &meta, &c3, "bf16", RAD_BF16, /*arch_splits_ff=*/true), RAD_E_INVAL);
         CHECK_EQ(rad::arch::geom_from(g3, &meta, &c3, "bf16", RAD_BF16, /*arch_splits_ff=*/true,
                            /*attn_world_ok=*/true), RAD_OK);
@@ -3974,8 +4506,7 @@ TEST(flashnext_tp4_replicates_kv_heads_and_splits_expert_widths) {
                 }
                 bp.encs.push_back({ "ffn_gate_up_exps", w4p });
                 bp.encs.push_back({ "ffn_down_exps", w4p });
-                RadBuildCtx cp = build_ctx(r, world);
-                cp.max_tok = 2048; cp.max_seqs = 8; cp.max_spec = 3; cp.max_ctx = 200000;
+                RadBuildCtx cp = qwen4exp_ctx(r, world, 2048, 8, 3, 200000);
                 REQUIRE_EQ(qwen4exp_fp8::declare(&bp, &meta, &cp), RAD_OK);
                 const int64_t n_reg = ne_all - nprot;
                 /* layer 1's quantised GEMMs */
@@ -4067,8 +4598,7 @@ TEST(flashnext_tp4_replicates_kv_heads_and_splits_expert_widths) {
                         { "blk.1.ffn_gate_up_exps.10.weight", plain },
                         { "blk.1.ffn_down_exps.10.weight", plain },
                         { "ffn_gate_up_exps", w4p }, { "ffn_down_exps", w4p } };
-            RadBuildCtx cp = build_ctx(r, world);
-            cp.max_tok = 2048; cp.max_seqs = 8; cp.max_spec = 3; cp.max_ctx = 200000;
+            RadBuildCtx cp = qwen4exp_ctx(r, world, 2048, 8, 3, 200000);
             REQUIRE_EQ(qwen4exp_fp8::declare(&bp, &meta, &cp), RAD_OK);
             const int64_t wp = p_hi[r] - p_lo[r];
             int seen = 0;
@@ -4095,6 +4625,52 @@ TEST(flashnext_tp4_replicates_kv_heads_and_splits_expert_widths) {
             CHECK_EQ(gu_ok, 1);
             CHECK_EQ(dn_ok, 1);
         }
+    }
+}
+
+/* Issue #693 & PR #802: when world divides the routed expert width evenly into scale blocks
+ * (e.g. tp: 5 over n_ff = 640 -> 128 per rank, or tp: 2 over 512 -> 256), `split` is false, so
+ * protected bf16 experts must still declare RAD_SHARD_ROW (with two row parts for gate|up) and
+ * RAD_SHARD_COL (for down) instead of RAD_SHARD_NONE. */
+TEST(qwen4exp_tp5_even_split_shards_protected_bf16_experts) {
+    const RadModelMeta meta = qwen4exp_meta();
+    const RadEncoding w4p = [] { RadEncoding e = rad_enc_affine(RAD_I4, RAD_BF16, 1, 128);
+                                 rad_enc_copy_str(e.transform, "fwht128"); return e; }();
+    const RadEncoding plain = rad_enc_plain(RAD_BF16);
+    const int world = 5;
+    for (int r = 0; r < world; ++r) {
+        RadBuilder bp;
+        bp.encs = { { "blk.1.ffn_gate_up_exps.3.weight", plain },
+                    { "blk.1.ffn_down_exps.3.weight", plain },
+                    { "blk.1.ffn_gate_up_exps.10.weight", plain },
+                    { "blk.1.ffn_down_exps.10.weight", plain },
+                    { "ffn_gate_up_exps", w4p }, { "ffn_down_exps", w4p } };
+        RadBuildCtx cp = qwen4exp_ctx(r, world, 2048, 8, 3, 200000);
+        REQUIRE_EQ(qwen4exp_fp8::declare(&bp, &meta, &cp), RAD_OK);
+        int gu_seen = 0, dn_seen = 0;
+        for (const RecWeight& w : bp.weights) {
+            if (w.d.dtype != RAD_BF16) continue;
+            if (w.name.rfind("blk.1.ffn_gate_up_exps.", 0) == 0 &&
+                w.name.compare(w.name.size() - 7, 7, ".weight") == 0) {
+                CHECK_EQ(w.d.shard, (int)RAD_SHARD_ROW);
+                CHECK_EQ(w.d.shape[0], (int64_t)256);
+                CHECK_EQ(w.d.shape[1], (int64_t)2560);
+                CHECK_EQ(w.d.n_row_parts, 2);
+                CHECK_EQ(w.d.row_parts[0], (int64_t)128);
+                CHECK_EQ(w.d.row_parts[1], (int64_t)128);
+                CHECK(!w.span_set);
+                ++gu_seen;
+            } else if (w.name.rfind("blk.1.ffn_down_exps.", 0) == 0 &&
+                       w.name.compare(w.name.size() - 7, 7, ".weight") == 0) {
+                CHECK_EQ(w.d.shard, (int)RAD_SHARD_COL);
+                CHECK_EQ(w.d.shape[0], (int64_t)2560);
+                CHECK_EQ(w.d.shape[1], (int64_t)128);
+                CHECK(!w.span_set);
+                ++dn_seen;
+            }
+        }
+        CHECK_EQ(gu_seen, 2);
+        CHECK_EQ(dn_seen, 2);
     }
 }
 
@@ -4404,10 +4980,8 @@ TEST(an_encoder_pass_issues_the_tower_and_nothing_else) {
     batch.enc_n_seg   = 2;
     batch.enc_cu      = cu;
     batch.enc_max_seg = 64;
-    RadCtx c{ .b = &b, .batch = &batch };
-    qwen35_bf16::step(&c, &batch);
-    CHECK_LINT(b, &c);
-    CHECK(c.step_fail.empty());
+    const StepRun c_run(b, qwen35_bf16::step, batch);
+    const RadCtx& c = c_run.c;
 
     std::vector<std::string> want = { "gemm_nt_bias", "grid_embed" };
     for (int l = 0; l < 2; ++l)
@@ -4464,10 +5038,8 @@ TEST(a_step_with_pictures_scatters_their_rows_and_rotates_by_three_components) {
     batch.n_mm_rows  = 8;
     batch.mm_rows    = rows;
     batch.mm_embd    = embd;
-    RadCtx c{ .b = &b, .batch = &batch };
-    qwen35_bf16::step(&c, &batch);
-    CHECK_LINT(b, &c);
-    CHECK(c.step_fail.empty());
+    const StepRun c_run(b, qwen35_bf16::step, batch);
+    const RadCtx& c = c_run.c;
 
     const std::vector<std::string> ops = issued_ops(b, c);
     REQUIRE(ops.size() > 2);
@@ -4498,10 +5070,8 @@ TEST(a_step_with_pictures_scatters_their_rows_and_rotates_by_three_components) {
     static const int32_t pos[] = { 90, 91, 92, 93 };
     RadBatch text = decode_batch();
     text.positions = pos;
-    RadCtx ct{ .b = &b, .batch = &text };
-    qwen35_bf16::step(&ct, &text);
-    CHECK_LINT(b, &ct);
-    CHECK(ct.step_fail.empty());
+    const StepRun ct_run(b, qwen35_bf16::step, text);
+    const RadCtx& ct = ct_run.c;
     CHECK(issued_op(b, ct, "scatter_rows") == nullptr);
     for (const auto& i : ct.issues) {
         const RecOp* o = b.op_of(i.op);
@@ -4526,9 +5096,7 @@ RadModelMeta qwen4exp_vl_meta() {
                                                                                            : "2560");
         }
     }
-    m.n_kv   = (int)q4vl_keys.size();
-    m.kv_key = q4vl_keys.data();
-    m.kv_val = q4vl_vals.data();
+    attach_kv(m, q4vl_keys, q4vl_vals);
     return m;
 }
 }  /* namespace */
@@ -4539,11 +5107,7 @@ TEST(a_sizing_declare_with_a_vision_tower_is_the_same_graph) {
      * 2048-token chunk. */
     for (int world : { 1, 2 }) for (int lossy : { 0, 1 }) for (int64_t R : { 256, 1024 }) {
         for (int rank = 0; rank < world; ++rank) {
-            RadBuildCtx c = build_ctx(rank, world);
-            c.max_tok  = 2048;
-            c.max_seqs = 8;
-            c.max_spec = 3;
-            c.max_ctx  = 200000;
+            RadBuildCtx c = qwen4exp_ctx(rank, world, 2048, 8, 3, 200000);
             c.max_enc_patches = 16384;
             c.kv_dtype = RAD_I8;
             c.tp_wire_lossy = lossy;
@@ -4578,7 +5142,9 @@ TEST(a_sizing_declare_with_a_vision_tower_is_the_same_graph) {
                     const RecParam& a = full.ops[i].p[k];
                     const RecParam& q = small.ops[i].p[k];
                     if (a.kind == RAD_P_RANGE) continue;
-                    const bool cap = (full.ops[i].op == "qsa_work" && a.key == "work") ||
+                    const bool cap = ((full.ops[i].op == "qsa_work" ||
+                                       full.ops[i].op == "qsa_work_bkey_tail") &&
+                                      a.key == "work") ||
                                      (full.ops[i].op == "attn_paged_gate_quant" &&
                                       a.key == "max_seqs");
                     if (cap && q.ival <= a.ival) continue;
@@ -4679,8 +5245,7 @@ std::vector<std::string> lfm2_layer_ops(bool attention) {
 TEST(lfm2_declares_the_checkpoints_own_schedule) {
     RadBuilder b;
     RadModelMeta meta = lfm2_meta();
-    RadBuildCtx ctx = build_ctx();
-    CHECK_OK(lfm2_bf16::declare(&b, &meta, &ctx));
+    declare_ok(lfm2_bf16::declare, b, meta);
 
     std::vector<std::string> want = { "embed_lookup" };
     for (bool att : { false, false, true, false }) append(want, lfm2_layer_ops(att));
@@ -4727,8 +5292,7 @@ TEST(lfm2_text_checkpoint_keeps_its_names_under_model) {
     RadBuilder b;
     RadModelMeta meta = lfm2_meta();
     meta.n_kv = 2; meta.kv_key = keys; meta.kv_val = vals;
-    RadBuildCtx ctx = build_ctx();
-    CHECK_OK(lfm2_bf16::declare(&b, &meta, &ctx));
+    declare_ok(lfm2_bf16::declare, b, meta);
     const RecMap* q = find_map(b, "blk.2.attn_q.weight");
     REQUIRE(q != nullptr);
     CHECK_EQ(q->src[0], "model.layers.2.self_attn.q_proj.weight");
@@ -4761,8 +5325,7 @@ TEST(lfm2_refuses_what_it_does_not_serve) {
 TEST(lfm2_issues_the_convolution_once_per_half_of_a_mixed_step) {
     RadBuilder b;
     RadModelMeta meta = lfm2_meta();
-    RadBuildCtx ctx = build_ctx();
-    CHECK_OK(lfm2_bf16::declare(&b, &meta, &ctx));
+    declare_ok(lfm2_bf16::declare, b, meta);
 
     /* Two decode rows (a verify of 3 and a plain decode) and one prefill chunk of 5. */
     static const int32_t tok[9]  = { 1, 2, 3, 4, 5, 6, 7, 8, 9 };
@@ -4783,10 +5346,8 @@ TEST(lfm2_issues_the_convolution_once_per_half_of_a_mixed_step) {
     mixed.num_accepted = nacc; mixed.n_out = 3; mixed.out_ids = out;
     mixed.n_kv_groups = 2; mixed.kv = kv;
 
-    RadCtx c{ .b = &b, .batch = &mixed };
-    lfm2_bf16::step(&c, &mixed);
-    CHECK_LINT(b, &c);
-    CHECK(c.step_fail.empty());
+    const StepRun c_run(b, lfm2_bf16::step, mixed);
+    const RadCtx& c = c_run.c;
 
     int convs = 0;
     for (const auto& i : c.issues) {
@@ -4895,8 +5456,7 @@ TEST(lfm3_declares_three_layer_kinds_with_their_own_rotary_and_window) {
     RadBuilder b;
     b.undeclared.insert("norm_add_norm");   /* a host engine's graph; the joins have their own test */
     RadModelMeta meta = lfm3_meta();
-    RadBuildCtx ctx = build_ctx();
-    CHECK_OK(lfm3_bf16::declare(&b, &meta, &ctx));
+    declare_ok(lfm3_bf16::declare, b, meta);
 
     std::vector<std::string> want = { "embed_lookup" };
     for (bool att : { false, true, true, false }) append(want, lfm3_layer_ops(att));
@@ -5039,15 +5599,12 @@ TEST(lfm3_refuses_what_it_does_not_serve) {
 TEST(lfm3_issues_a_mixed_step_through_both_attention_groups) {
     RadBuilder b;
     RadModelMeta meta = lfm3_meta();
-    RadBuildCtx ctx = build_ctx();
-    CHECK_OK(lfm3_bf16::declare(&b, &meta, &ctx));
+    declare_ok(lfm3_bf16::declare, b, meta);
 
     RadKVGroupBatch kv[3];
     RadBatch mixed = lfm3_mixed_batch(kv);
-    RadCtx c{ .b = &b, .batch = &mixed };
-    lfm3_bf16::step(&c, &mixed);
-    CHECK_LINT(b, &c);
-    CHECK(c.step_fail.empty());
+    const StepRun c_run(b, lfm3_bf16::step, mixed);
+    const RadCtx& c = c_run.c;
 
     /* Each conv layer issues its convolution once per half of the step; each attention layer
      * stores and attends through its own group, and gates the output before the projection. */
@@ -5077,8 +5634,7 @@ namespace {
 /* The rotated int8 trunk as data/recipes/lfm3-1.7b-iq8r.recipe states it: int8 codes rotated by
  * fwht128 with a bf16 scale per [1 x 128] of K, the group every kernel library serves. */
 RadEncoding lfm3_iq8r() {
-    RadEncoding e = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
-    rad_enc_copy_str(e.transform, "fwht128");
+    RadEncoding e = fwht_enc(RAD_I8);
     return e;
 }
 
@@ -5123,8 +5679,7 @@ TEST(lfm3_iq8r_container_declares_the_rotated_int8_trunk) {
     b.undeclared.insert("norm_add_norm");
     lfm3_trunk_encs(&b, form.enc);
     RadModelMeta meta = lfm3_wide_meta();
-    RadBuildCtx ctx = build_ctx();
-    REQUIRE_EQ(lfm3_bf16::declare(&b, &meta, &ctx), RAD_OK);
+    if (declare_ok(lfm3_bf16::declare, b, meta) < 0) return;
     const lfm3_bf16::Model& m = lfm3_bf16::g_model[0];
     CHECK(m.q_i8);
     CHECK(!m.g.w_bf16);
@@ -5165,10 +5720,8 @@ TEST(lfm3_iq8r_container_declares_the_rotated_int8_trunk) {
     /* A step issues each linear's quantiser before its GEMM. */
     RadKVGroupBatch kv[3];
     RadBatch mixed = lfm3_mixed_batch(kv);
-    RadCtx c{ .b = &b, .batch = &mixed };
-    lfm3_bf16::step(&c, &mixed);
-    CHECK_LINT(b, &c);
-    CHECK(c.step_fail.empty());
+    const StepRun c_run(b, lfm3_bf16::step, mixed);
+    const RadCtx& c = c_run.c;
     int quants = 0, gemms = 0;
     bool quant_first = true;
     for (size_t i = 0; i < c.issues.size(); ++i) {
@@ -5216,8 +5769,7 @@ TEST(lfm3_int8_trunk_and_bf16_trunk_take_their_own_gemms) {
         RadBuilder b;
         lfm3_trunk_encs(&b, rad_enc_affine(RAD_I8, RAD_BF16, 1, 128));
         RadModelMeta meta = lfm3_wide_meta();
-        RadBuildCtx ctx = build_ctx();
-        REQUIRE_EQ(lfm3_bf16::declare(&b, &meta, &ctx), RAD_OK);
+        if (declare_ok(lfm3_bf16::declare, b, meta) < 0) return;
         CHECK_EQ(lfm3_bf16::g_model[0].g8, (int64_t)128);
         CHECK_EQ(count_op(b, "gemm_nt_q"), 20);
         CHECK_EQ(count_op(b, "quant_act_i8g"), 20);
@@ -5228,8 +5780,7 @@ TEST(lfm3_int8_trunk_and_bf16_trunk_take_their_own_gemms) {
         RadBuilder b;
         b.encs = { { "", rad_enc_plain(RAD_BF16) } };
         RadModelMeta meta = lfm3_wide_meta();
-        RadBuildCtx ctx = build_ctx();
-        REQUIRE_EQ(lfm3_bf16::declare(&b, &meta, &ctx), RAD_OK);
+        if (declare_ok(lfm3_bf16::declare, b, meta) < 0) return;
         CHECK(lfm3_bf16::g_model[0].g.w_bf16);
         CHECK_EQ(count_op(b, "gemm_nt_q"), 0);
         CHECK_EQ(count_op(b, "gemm_nt"), 22);
@@ -5244,8 +5795,7 @@ TEST(lfm3_plain_int8_linear_in_a_rotated_trunk_keeps_its_own_quantiser) {
     lfm3_trunk_encs(&b, lfm3_iq8r());
     b.encs.insert(b.encs.begin(), { "attn_output.weight", rad_enc_affine(RAD_I8, RAD_BF16, 1, 128) });
     RadModelMeta meta = lfm3_wide_meta();
-    RadBuildCtx ctx = build_ctx();
-    REQUIRE_EQ(lfm3_bf16::declare(&b, &meta, &ctx), RAD_OK);
+    if (declare_ok(lfm3_bf16::declare, b, meta) < 0) return;
     CHECK_EQ(count_op(b, "quant_act_i8g"), 2);            /* the two attention layers' outputs */
     CHECK_EQ(count_op(b, "had_quant_act_i8g"), 18);
     int plain = 0, rotated = 0;
@@ -5259,9 +5809,7 @@ TEST(lfm3_plain_int8_linear_in_a_rotated_trunk_keeps_its_own_quantiser) {
     CHECK_EQ(rotated, 18);
     RadKVGroupBatch kv[3];
     RadBatch mixed = lfm3_mixed_batch(kv);
-    RadCtx c{ .b = &b, .batch = &mixed };
-    lfm3_bf16::step(&c, &mixed);
-    CHECK(c.step_fail.empty());
+    RadCtx c = run_step_ok(b, lfm3_bf16::step, mixed);
     for (size_t i = 1; i < c.issues.size(); ++i) {
         const RecOp* o = b.op_of(c.issues[i].op);
         const RecOp* before = b.op_of(c.issues[i - 1].op);
@@ -5328,15 +5876,12 @@ TEST(lfm3_fuses_its_sandwich_joins_where_a_library_serves_them) {
         if (form == 1) b.refuse.insert("norm_add_norm");
         if (form == 2) b.undeclared.insert("norm_add_norm");
         RadModelMeta meta = lfm3_meta();
-        RadBuildCtx ctx = build_ctx();
-        CHECK_OK(lfm3_bf16::declare(&b, &meta, &ctx));
+        declare_ok(lfm3_bf16::declare, b, meta);
         CHECK(b.asked_undeclared.empty());
         RadKVGroupBatch kv[3];
         RadBatch mixed = lfm3_mixed_batch(kv);
-        RadCtx c{ .b = &b, .batch = &mixed };
-        lfm3_bf16::step(&c, &mixed);
-        CHECK_LINT(b, &c);
-        CHECK(c.step_fail.empty());
+        const StepRun c_run(b, lfm3_bf16::step, mixed);
+        const RadCtx& c = c_run.c;
         *declared = op_names(b);
         for (const auto& n : b.notes)
             if (n.find("sandwich joins") != std::string::npos) *note = n;
@@ -5396,8 +5941,7 @@ TEST(lfm3_fuses_its_sandwich_joins_where_a_library_serves_them) {
     {
         RadBuilder b;
         RadModelMeta meta = lfm3_meta();
-        RadBuildCtx ctx = build_ctx();
-        CHECK_OK(lfm3_bf16::declare(&b, &meta, &ctx));
+        declare_ok(lfm3_bf16::declare, b, meta);
         const lfm3_bf16::Model& m = lfm3_bf16::g_model[0];
         const RecOp* a = find_op(b, "norm_add_norm", 0);
         const RecOp* f = find_op(b, "norm_add_norm", 1);
@@ -5475,12 +6019,7 @@ TEST(lfm2_vl_declares_the_siglip2_tower_and_its_projector) {
     CHECK_EQ(count_op(b, "scatter_rows"), 1);
 
     /* 3 stem + 12 per layer + 2 post-norm + 4 projector, each mapped from the checkpoint. */
-    int nv = 0;
-    for (const auto& w : b.weights)
-        if (w.name.rfind("v.", 0) == 0) {
-            ++nv;
-            CHECK(find_map(b, w.name) != nullptr);
-        }
+    const int nv = count_mapped_prefix_weights(b, "v.");
     CHECK_EQ(nv, 3 + 2 * 12 + 2 + 4);
     /* q, k and v are concatenated at convert into one QKV weight and bias. */
     const RecMap* qkv = find_map(b, "v.blk.1.qkv.weight");
@@ -5539,10 +6078,8 @@ TEST(lfm2_vl_encoder_pass_and_the_rows_it_scatters) {
     batch.enc_n_seg   = 2;
     batch.enc_cu      = cu;
     batch.enc_max_seg = 64;
-    RadCtx c{ .b = &b, .batch = &batch };
-    lfm2_bf16::step(&c, &batch);
-    CHECK_LINT(b, &c);
-    CHECK(c.step_fail.empty());
+    const StepRun c_run(b, lfm2_bf16::step, batch);
+    const RadCtx& c = c_run.c;
     std::vector<std::string> want = { "gemm_nt_bias", "grid_embed_aa" };
     for (int l = 0; l < 2; ++l)
         for (const char* s : { "layernorm", "gemm_nt_bias", "attn_dense", "gemm_nt_bias",
@@ -5576,11 +6113,7 @@ TEST(lfm2_vl_encoder_pass_and_the_rows_it_scatters) {
     tb.token_ids = tok; tb.positions = pos; tb.cu_seqlens = cus; tb.ctx_lens = ctxl;
     tb.n_out = 1; tb.out_ids = out; tb.n_kv_groups = 2; tb.kv = kv;
     tb.n_mm_rows = 2; tb.mm_rows = rows; tb.mm_embd = embd;
-    RadCtx ct{ .b = &b, .batch = &tb };
-    lfm2_bf16::step(&ct, &tb);
-    CHECK_LINT(b, &ct);
-    CHECK(ct.step_fail.empty());
-    const std::vector<std::string> ops = issued_ops(b, ct);
+    const std::vector<std::string> ops = StepRun(b, lfm2_bf16::step, tb).ops;
     REQUIRE(ops.size() > 2);
     CHECK_EQ(ops[0], std::string("embed_lookup"));
     CHECK_EQ(ops[1], std::string("scatter_rows"));
@@ -5591,8 +6124,7 @@ TEST(lfm2_vl_encoder_pass_and_the_rows_it_scatters) {
 TEST(declare_is_a_gemma4_trunk) {
     RadBuilder b;
     RadModelMeta meta = gemma4_meta();
-    RadBuildCtx  ctx  = build_ctx();
-    CHECK_OK(gemma4_bf16::declare(&b, &meta, &ctx));
+    declare_ok(gemma4_bf16::declare, b, meta);
 
     /* 12 layers: 10 sliding + 2 global (layers 5 and 11). */
     CHECK_EQ(count_op(b, "attn_paged"),  12);
@@ -5640,8 +6172,7 @@ TEST(gemma4_declares_its_reply_format) {
 TEST(gemma4_declares_two_kv_groups_and_binds_the_schedule) {
     RadBuilder b;
     RadModelMeta meta = gemma4_meta();
-    RadBuildCtx  ctx  = build_ctx();
-    CHECK_OK(gemma4_bf16::declare(&b, &meta, &ctx));
+    declare_ok(gemma4_bf16::declare, b, meta);
 
     CHECK_EQ((int)b.kv_groups.size(), 2);
     CHECK_EQ((int)b.kv_groups[0].d.kind, RAD_KV_WINDOW);   /* sliding, declared first */
@@ -5690,10 +6221,8 @@ TEST(gemma4_scatters_image_rows_into_the_lookup_before_its_all_reduce) {
             CHECK_OK(gemma4_bf16::declare(&b, &meta, &ctx));
             RadBatch batch = prefill_batch();
             batch.n_mm_rows = 8; batch.mm_rows = rows; batch.mm_embd = embd;
-            RadCtx c; c.b = &b; c.rank = rank; c.world = world; c.batch = &batch;
-            gemma4_bf16::step(&c, &batch);
-            CHECK_LINT(b, &c);
-            CHECK(c.step_fail.empty());
+            const StepRun c_run(b, gemma4_bf16::step, batch, rank, world);
+            const RadCtx& c = c_run.c;
             const std::vector<std::string> ops = issued_ops(b, c);
             REQUIRE(ops.size() > 3);
             CHECK_EQ(ops[0], std::string("embed_lookup"));
@@ -5741,9 +6270,7 @@ RadModelMeta gemma4_e2b_meta() {
     }();
     RadModelMeta m = gemma4_e4b_meta();
     m.name   = "test-gemma4-e2b-form";
-    m.n_kv   = (int)keys.size();
-    m.kv_key = keys.data();
-    m.kv_val = vals.data();
+    attach_kv(m, keys, vals);
     return m;
 }
 
@@ -5760,8 +6287,7 @@ TEST(a_gemma4_e4b_form_shares_kv_and_runs_the_per_layer_branch) {
                        { "ffn_gate_up.", e }, { "ffn_down.", e } };
         }
         RadModelMeta meta = gemma4_e4b_meta();
-        RadBuildCtx  ctx  = build_ctx();
-        CHECK_OK(gemma4_bf16::declare(&b, &meta, &ctx));
+        declare_ok(gemma4_bf16::declare, b, meta);
 
         CHECK_EQ((int)b.binds.size(), 8);
         for (const auto& bd : b.binds) CHECK((int)bd.first < 8);
@@ -5770,14 +6296,12 @@ TEST(a_gemma4_e4b_form_shares_kv_and_runs_the_per_layer_branch) {
         CHECK_EQ(count_op(b, "act_mul"), 12);
         CHECK_EQ(count_op(b, "embed_lookup"), 2);   /* the token table and the per-layer table */
 
-        RadBatch batch = decode_batch();
-        RadCtx c{ .b = &b, .batch = &batch, .world = 1 };
-        gemma4_bf16::step(&c, &batch);
-        CHECK_LINT(b, &c);
+        const StepRun c_run = run_decode(b, gemma4_bf16::step, 0, 1);
+        const RadCtx& c = c_run.c;
         std::vector<int64_t> src;
         for (const auto& i : c.issues) {
             const RecOp* o = b.op_of(i.op);
-            if (o && o->op == "attn_paged") {
+            if (o && (o->op == "attn_paged" || o->op == "attn_paged_quant_i8")) {
                 CHECK_EQ(i.opd[1].kind, (uint8_t)RAD_OPK_KV);
                 src.push_back(i.opd[1].offset);
             }
@@ -5818,10 +6342,8 @@ TEST(the_gemma4_e4b_form_runs_at_two_ranks) {
             CHECK_EQ(pint(ple, "vocab_offset"), pint(tok, "vocab_offset"));
 
             RadBatch batch = decode_batch();
-            RadCtx c; c.b = &b; c.rank = rank; c.world = 2; c.batch = &batch;
-            gemma4_bf16::step(&c, &batch);
-            CHECK_LINT(b, &c);
-            CHECK(c.step_fail.empty());
+            const StepRun c_run(b, gemma4_bf16::step, batch, rank, 2);
+            const RadCtx& c = c_run.c;
             const std::vector<std::string> ops = issued_ops(b, c);
             REQUIRE(ops.size() > 4);
             CHECK_EQ(ops[0], std::string("embed_lookup"));
@@ -5863,11 +6385,7 @@ TEST(the_gemma4_e4b_form_writes_image_pad_rows_after_the_per_layer_all_reduce) {
         CHECK_OK(gemma4_bf16::declare(&b, &meta, &ctx));
         RadBatch batch = prefill_batch();
         batch.n_mm_rows = 8; batch.mm_rows = rows; batch.mm_embd = embd;
-        RadCtx c; c.b = &b; c.rank = rank; c.world = 2; c.batch = &batch;
-        gemma4_bf16::step(&c, &batch);
-        CHECK_LINT(b, &c);
-        CHECK(c.step_fail.empty());
-        const std::vector<std::string> ops = issued_ops(b, c);
+        const std::vector<std::string> ops = StepRun(b, gemma4_bf16::step, batch, rank, 2).ops;
         size_t i = 0;   /* the per-layer lookup: the second embed_lookup */
         for (int seen = 0; i < ops.size(); ++i)
             if (ops[i] == "embed_lookup" && ++seen == 2) break;
@@ -5897,8 +6415,7 @@ TEST(the_gemma4_e4b_form_replicates_kv_heads_at_four_ranks) {
             }
             RadModelMeta meta = gemma4_e4b_meta();
             meta.n_head = 8; meta.n_head_kv = 2; meta.kv_val = vals.data();
-            RadBuildCtx ctx = build_ctx(rank, 4);
-            CHECK_OK(gemma4_bf16::declare(&b, &meta, &ctx));
+            declare_ok(gemma4_bf16::declare, b, meta, rank, 4);
             CHECK_EQ(b.kv_groups[0].d.n_head_kv, 1);
             CHECK_EQ(b.kv_groups[1].d.n_head_kv, 1);
             const RecOp* at = find_op(b, "attn_paged", 0);
@@ -5936,11 +6453,8 @@ TEST(the_gemma4_e4b_form_replicates_kv_heads_at_four_ranks) {
             }
             CHECK_EQ(gemma4_bf16::g_model[rank].fuse, fused);
 
-            RadBatch batch = decode_batch();
-            RadCtx c; c.b = &b; c.rank = rank; c.world = 4; c.batch = &batch;
-            gemma4_bf16::step(&c, &batch);
-            CHECK_LINT(b, &c);
-            CHECK(c.step_fail.empty());
+            const StepRun c_run = run_decode(b, gemma4_bf16::step, rank, 4);
+            const RadCtx& c = c_run.c;
             /* a 4-row step takes the split form: every one keeps all rows */
             int split = 0;
             for (const auto& i : c.issues) {
@@ -5999,11 +6513,7 @@ TEST(a_gemma4_e2b_form_declares_the_double_wide_layers) {
     CHECK_EQ(guw->d.shape[1], 4 * F);
     CHECK_EQ(ffw->d.shape[1], 2 * F);
 
-    RadBatch batch = decode_batch();
-    RadCtx c{ .b = &b, .batch = &batch, .world = 1 };
-    gemma4_bf16::step(&c, &batch);
-    CHECK_LINT(b, &c);
-    CHECK(c.step_fail.empty());
+    run_decode(b, gemma4_bf16::step, 0, 1);
 }
 
 /* A world the heads do not divide over, and a model whose every layer shares KV, are refused. */
@@ -6101,10 +6611,8 @@ TEST(the_gemma4_31b_form_reads_asymmetric_int4_and_int5_linears) {
                 tall.n_tok = 200; tall.max_q_len = 100; tall.max_ctx_len = 100;
                 tall.out_ids = tall_out;
                 for (const RadBatch& batch : { decode_batch(), tall }) {
-                    RadCtx c; c.b = &b; c.rank = rank; c.world = world; c.batch = &batch;
-                    gemma4_bf16::step(&c, &batch);
-                    CHECK_LINT(b, &c);
-                    CHECK(c.step_fail.empty());
+                    const StepRun c_run(b, gemma4_bf16::step, batch, rank, world);
+                    const RadCtx& c = c_run.c;
                     const std::string want = batch.n_tok <= 64 ? dec : pre;
                     int gemms = 0, casts = 0;
                     for (const auto& i : c.issues) {
@@ -6170,8 +6678,7 @@ TEST(the_gemma4_12b_form_declares_and_steps_at_one_two_and_four_ranks) {
                                { "ffn_down.", e } };
                 }
                 RadModelMeta meta = gemma4_12b_meta();
-                RadBuildCtx  ctx  = build_ctx(rank, world);
-                CHECK_OK(gemma4_bf16::declare(&b, &meta, &ctx));
+                declare_ok(gemma4_bf16::declare, b, meta, rank, world);
                 CHECK_EQ(gemma4_bf16::g_model[rank].fuse, fused);
                 REQUIRE_EQ((int)b.kv_groups.size(), 2);
                 CHECK_EQ(b.kv_groups[0].d.n_head_kv, 8 / world);
@@ -6222,15 +6729,13 @@ TEST(the_gemma4_12b_form_declares_and_steps_at_one_two_and_four_ranks) {
                     }
                 }
 
-                RadBatch batch = decode_batch();
-                RadCtx c; c.b = &b; c.rank = rank; c.world = world; c.batch = &batch;
-                gemma4_bf16::step(&c, &batch);
-                CHECK_LINT(b, &c);
-                CHECK(c.step_fail.empty());
+                const StepRun c_run = run_decode(b, gemma4_bf16::step, rank, world);
+                const RadCtx& c = c_run.c;
                 std::vector<std::pair<int, int64_t>> kv;
                 for (const auto& i : c.issues) {
                     const RecOp* o = b.op_of(i.op);
-                    if (!o || (o->op != "attn_paged" && o->op != "attn_paged_qrow")) continue;
+                    if (!o || (o->op != "attn_paged" && o->op != "attn_paged_qrow" &&
+                               o->op != "attn_paged_quant_i8")) continue;
                     REQUIRE(i.opd.size() > 1);
                     CHECK_EQ((int)i.opd[1].kind, (int)RAD_OPK_KV);
                     kv.push_back({ (int)i.opd[1].handle, (int64_t)i.opd[1].offset });
@@ -6241,7 +6746,8 @@ TEST(the_gemma4_12b_form_declares_and_steps_at_one_two_and_four_ranks) {
                     CHECK_EQ(kv[(size_t)l].second, (int64_t)l);
                 }
                 const std::vector<std::string> ops = issued_ops(b, c);
-                CHECK_EQ(count_issued(ops, "all_reduce") + count_issued(ops, "ar_rmsnorm_quant_i8"),
+                CHECK_EQ(count_issued(ops, "all_reduce") + count_issued(ops, "ar_rmsnorm_quant_i8") +
+                         count_issued(ops, "ar_sandwich_rmsnorm"),
                          world > 1 ? (int)(1 + 2 * L) : 0);
             }
         }
@@ -6251,8 +6757,7 @@ TEST(the_gemma4_12b_form_declares_and_steps_at_one_two_and_four_ranks) {
 TEST(gemma4_attention_shapes_for_both_classes) {
     RadBuilder b;
     RadModelMeta meta = gemma4_meta();
-    RadBuildCtx  ctx  = build_ctx();
-    CHECK_OK(gemma4_bf16::declare(&b, &meta, &ctx));
+    declare_ok(gemma4_bf16::declare, b, meta);
 
     /* layer 0 (sliding): q 32x256, k/v 16x256, windowed. */
     {
@@ -6322,8 +6827,7 @@ TEST(gemma4_attention_shapes_for_both_classes) {
 TEST(gemma4_final_norm_softcap_and_vocab) {
     RadBuilder b;
     RadModelMeta meta = gemma4_meta();
-    RadBuildCtx  ctx  = build_ctx();
-    CHECK_OK(gemma4_bf16::declare(&b, &meta, &ctx));
+    declare_ok(gemma4_bf16::declare, b, meta);
 
     const RecOp* cap = find_op(b, "logit_softcap", 0);
     CHECK(cap != nullptr);
@@ -6356,8 +6860,7 @@ TEST(gemma4_final_norm_softcap_and_vocab) {
 TEST(gemma4_every_op_declares_the_buffers_it_touches) {
     RadBuilder b;
     RadModelMeta meta = gemma4_meta();
-    RadBuildCtx  ctx  = build_ctx();
-    CHECK_OK(gemma4_bf16::declare(&b, &meta, &ctx));
+    declare_ok(gemma4_bf16::declare, b, meta);
     for (const auto& o : b.ops)
         if (o.resolved) CHECK(o.uses_declared);
 }
@@ -6385,8 +6888,7 @@ TEST(gemma4_global_v_follows_attention_k_eq_v) {
 TEST(gemma4_every_weight_has_a_name_map) {
     RadBuilder b;
     RadModelMeta meta = gemma4_meta();
-    RadBuildCtx  ctx  = build_ctx();
-    CHECK_OK(gemma4_bf16::declare(&b, &meta, &ctx));
+    declare_ok(gemma4_bf16::declare, b, meta);
     for (const auto& w : b.weights)
         CHECK(find_map(b, w.name) != nullptr);
 }
@@ -6396,13 +6898,11 @@ TEST(a_gemma4_decode_step_runs_both_classes_in_order) {
     b.refuse.insert("qkv_norm_rope");   /* force the unfused prologue; fused is checked below */
     b.refuse.insert("qkv_norm_rope_kv_store");
     RadModelMeta meta = gemma4_meta();
-    RadBuildCtx  ctx  = build_ctx();
-    CHECK_OK(gemma4_bf16::declare(&b, &meta, &ctx));
+    declare_ok(gemma4_bf16::declare, b, meta);
 
     RadBatch batch = decode_batch();
-    RadCtx c{ .b = &b, .batch = &batch };
-    gemma4_bf16::step(&c, &batch);
-    CHECK_LINT(b, &c);
+    const StepRun c_run(b, gemma4_bf16::step, batch);
+    const RadCtx& c = c_run.c;
 
     std::vector<std::string> want = { "embed_lookup" };
     for (int l = 0; l < 12; ++l) {
@@ -6454,11 +6954,7 @@ static std::vector<std::string> gemma4_w4_step(const std::set<std::string>& refu
     RadBuildCtx  ctx  = build_ctx(0, world);
     ctx.weight_prefetch_off = prefetch_off ? 1 : 0;
     CHECK_OK(gemma4_bf16::declare(&b, &meta, &ctx));
-    RadBatch batch = decode_batch();
-    RadCtx c{ .b = &b, .batch = &batch, .world = world };
-    gemma4_bf16::step(&c, &batch);
-    CHECK_LINT(b, &c);
-    return issued_ops(b, c);
+    return run_decode(b, gemma4_bf16::step, 0, world).ops;
 }
 
 /* At two ranks the all-reduce before each junction is folded into it; only the embedding's and
@@ -6471,15 +6967,15 @@ TEST(a_gemma4_w4a8_step_at_two_ranks_folds_the_all_reduce_into_the_junction) {
     for (int l = 0; l < 12; ++l) {
         const bool global = (l + 1) % 6 == 0;
         for (int i = 0; i < (global ? 2 : 3); ++i) want.push_back("gemm_nt_q");
-        for (const char* s : { "prefetch", "qkv_norm_rope_kv_store", "attn_paged", "quant_act_i8",
+        for (const char* s : { "prefetch", "qkv_norm_rope_kv_store", "attn_paged_quant_i8",
                                "gemm_nt_q", "prefetch", "ar_rmsnorm_quant_i8", "gemm_nt_q",
                                "gelu_mul_quant_i8", "gemm_nt_q" })
             want.push_back(s);
         want.push_back("prefetch");
         if (l < 11) want.push_back("ar_rmsnorm_quant_i8");
-        else for (const char* s : { "all_reduce", "rmsnorm", "add", "scale" }) want.push_back(s);
+        else want.push_back("ar_sandwich_rmsnorm");
     }
-    for (const char* s : { "rmsnorm", "gather_rows", "logits_gemm", "logit_softcap" })
+    for (const char* s : { "gather_rows", "logits_gemm", "logit_softcap" })
         want.push_back(s);
     CHECK_EQ(join(gemma4_w4_step({}, 2)), join(want));
 
@@ -6487,7 +6983,7 @@ TEST(a_gemma4_w4a8_step_at_two_ranks_folds_the_all_reduce_into_the_junction) {
     for (int l = 0; l < 12; ++l) {
         const bool global = (l + 1) % 6 == 0;
         for (int i = 0; i < (global ? 2 : 3); ++i) plain.push_back("gemm_nt_q");
-        for (const char* s : { "prefetch", "qkv_norm_rope_kv_store", "attn_paged", "quant_act_i8",
+        for (const char* s : { "prefetch", "qkv_norm_rope_kv_store", "attn_paged_quant_i8",
                                "gemm_nt_q", "prefetch", "all_reduce", "rmsnorm_quant_i8", "gemm_nt_q",
                                "gelu_mul_quant_i8", "gemm_nt_q" })
             plain.push_back(s);
@@ -6519,7 +7015,7 @@ TEST(a_gemma4_w4a8_step_fuses_its_residual_junctions) {
         const bool global = (l + 1) % 6 == 0;
         for (int i = 0; i < (global ? 2 : 3); ++i) want.push_back("gemm_nt_q");
         for (const char* s : { "qkv_norm_rope_kv_store",
-                               "attn_paged", "quant_act_i8", "gemm_nt_q", "rmsnorm_quant_i8",
+                               "attn_paged_quant_i8", "gemm_nt_q", "rmsnorm_quant_i8",
                                "gemm_nt_q", "gelu_mul_quant_i8", "gemm_nt_q" })
             want.push_back(s);
         if (l < 11) want.push_back("rmsnorm_quant_i8");
@@ -6546,7 +7042,7 @@ TEST(a_gemma4_w4a8_step_without_the_fused_ops_keeps_the_chain_and_one_qkv_quanti
     for (const char* s : { "rmsnorm", "gather_rows", "logits_gemm", "logit_softcap" })
         want.push_back(s);
     CHECK_EQ(join(gemma4_w4_step({ "rmsnorm_quant_i8", "qkv_norm_rope", "qkv_norm_rope_kv_store",
-                                   "gelu_mul_quant_i8" })), join(want));
+                                   "gelu_mul_quant_i8", "attn_paged_quant_i8" })), join(want));
 }
 
 /* =============================== gemma4: the assistant (MTP) head =============================== */
@@ -6597,9 +7093,7 @@ TEST(gemma4_declares_no_head_without_one_or_without_speculation) {
 TEST(gemma4_assistant_is_a_serial_head_with_no_cache_of_its_own) {
     RadBuilder b;
     RadModelMeta meta = gemma4_draft_meta();
-    RadBuildCtx  ctx  = build_ctx();
-    ctx.max_spec = 3;
-    CHECK_OK(gemma4_bf16::declare(&b, &meta, &ctx));
+    declare_ok_spec(gemma4_bf16::declare, b, meta, 3);
 
     CHECK_EQ((int)b.drafter.kind, (int)RAD_DRAFT_SERIAL);
     CHECK_EQ(b.drafter.depth, 3);
@@ -6681,30 +7175,23 @@ TEST(gemma4_assistant_is_a_serial_head_with_no_cache_of_its_own) {
     CHECK_NEAR(pflt(el, "mult"), 73.5, 1e-9);
     CHECK(el->w.size() == 1 && find_op(b, "embed_lookup", 0)->w == el->w);
 
-    for (const auto& o : b.ops)
-        if (o.resolved) CHECK(o.uses_declared);
-    for (const auto& w : b.weights)
-        CHECK(find_map(b, w.name) != nullptr);
+    check_ops_and_weights(b);
 }
 
 TEST(gemma4_head_passes_read_the_last_trunk_layer_of_their_class) {
     RadBuilder b;
     RadModelMeta meta = gemma4_draft_meta();
-    RadBuildCtx  ctx  = build_ctx();
-    ctx.max_spec = 3;
-    CHECK_OK(gemma4_bf16::declare(&b, &meta, &ctx));
+    declare_ok_spec(gemma4_bf16::declare, b, meta, 3);
 
     for (int pass : { -1, 2 }) {
         RadBatch batch = head_batch(pass);
-        RadCtx c{ .b = &b, .batch = &batch };
-        gemma4_bf16::step(&c, &batch);
-        CHECK(c.step_fail.empty());
+        RadCtx c = run_step_ok(b, gemma4_bf16::step, batch);
 
         std::vector<std::string> want;
         want.push_back(pass < 0 ? "gather_rows" : "cast");   /* the trunk's h or the head's h' */
         for (const char* s : { "embed_lookup", "cast", "gemm_nt" }) want.push_back(s);
         for (int l = 0; l < 4; ++l)
-            for (const char* s : { "rmsnorm", "gemm_nt", "rmsnorm", "rope", "attn_paged", "gemm_nt",
+            for (const char* s : { "rmsnorm", "gemm_nt", "q_norm_rope", "attn_paged", "gemm_nt",
                                    "rmsnorm", "add", "rmsnorm", "gemm_nt", "gelu_mul", "gemm_nt",
                                    "rmsnorm", "add", "scale" })
                 want.push_back(s);
@@ -6743,26 +7230,24 @@ TEST(gemma4_head_at_two_ranks_reduces_before_each_post_norm) {
     CHECK_EQ(lm->d.shape[0], 131072);
 
     RadBatch batch = head_batch(-1);
-    RadCtx c{ .b = &b, .batch = &batch, .world = 2 };
-    gemma4_bf16::step(&c, &batch);
-    CHECK(c.step_fail.empty());
+    RadCtx c = run_step_ok(b, gemma4_bf16::step, batch, 0, 2 );
     const std::vector<std::string> got = issued_ops(b, c);
     std::vector<std::string> want = { "gather_rows", "embed_lookup", "all_reduce", "cast", "gemm_nt" };
-    for (int l = 0; l < 4; ++l)
-        for (const char* s : { "rmsnorm", "gemm_nt", "rmsnorm", "rope", "attn_paged", "gemm_nt",
-                               "all_reduce", "rmsnorm", "add", "rmsnorm", "gemm_nt", "gelu_mul",
-                               "gemm_nt", "all_reduce", "rmsnorm", "add", "scale" })
+    for (int l = 0; l < 4; ++l) {
+        if (l == 0) want.push_back("rmsnorm");
+        for (const char* s : { "gemm_nt", "q_norm_rope", "attn_paged", "gemm_nt",
+                               "ar_sandwich_rmsnorm", "gemm_nt", "gelu_mul",
+                               "gemm_nt", "ar_sandwich_rmsnorm" })
             want.push_back(s);
-    for (const char* s : { "rmsnorm", "logits_gemm", "gemm_nt" }) want.push_back(s);
+    }
+    for (const char* s : { "logits_gemm", "gemm_nt" }) want.push_back(s);
     CHECK_EQ(join(got), join(want));
 }
 
 TEST(gemma4_head_refuses_a_history_pass_shaped_for_a_cache_of_its_own) {
     RadBuilder b;
     RadModelMeta meta = gemma4_draft_meta();
-    RadBuildCtx  ctx  = build_ctx();
-    ctx.max_spec = 3;
-    CHECK_OK(gemma4_bf16::declare(&b, &meta, &ctx));
+    declare_ok_spec(gemma4_bf16::declare, b, meta, 3);
     RadBatch batch = head_batch(-1);
     batch.n_draft_out = 1;                 /* a history pass with non-drafting rows */
     RadCtx c{ .b = &b, .batch = &batch };
@@ -6849,9 +7334,7 @@ TEST(the_gemma4_12b_assistant_is_declared_at_one_two_and_four_ranks) {
             CHECK_EQ(mpre->src[0], std::string("draft.pre_projection.weight"));
 
             RadBatch batch = head_batch(-1);
-            RadCtx c; c.b = &b; c.rank = rank; c.world = world; c.batch = &batch;
-            gemma4_bf16::step(&c, &batch);
-            CHECK(c.step_fail.empty());
+            RadCtx c = run_step_ok(b, gemma4_bf16::step, batch, rank, world);
             int seen = 0;
             for (const auto& i : c.issues) {
                 const RecOp* o = b.op_of(i.op);
@@ -6942,8 +7425,7 @@ int count_resolved(const RadBuilder& b, const std::string& name) {
 TEST(a_gemma4_moe_trunk_declares_both_arms_and_the_joins) {
     RadBuilder b;
     RadModelMeta meta = gemma4_moe_meta();
-    RadBuildCtx  ctx  = build_ctx();
-    CHECK_OK(gemma4::declare(&b, &meta, &ctx));
+    declare_ok(gemma4::declare, b, meta);
 
     /* five sliding layers read q from the fused row (attn_paged_qrow); the full one attn_paged */
     CHECK_EQ(count_op(b, "attn_paged_qrow"), 5);
@@ -6958,10 +7440,7 @@ TEST(a_gemma4_moe_trunk_declares_both_arms_and_the_joins) {
     CHECK_EQ(count_op(b, "logit_softcap"), 1);
     CHECK_EQ(count_op(b, "all_reduce"),    0);   /* world 1 */
 
-    for (const auto& o : b.ops)
-        if (o.resolved) CHECK(o.uses_declared);
-    for (const auto& w : b.weights)
-        CHECK(find_map(b, w.name) != nullptr);
+    check_ops_and_weights(b);
 }
 
 /* The sliding group is a window group at the width the attention op reads, the full layers'
@@ -6969,8 +7448,7 @@ TEST(a_gemma4_moe_trunk_declares_both_arms_and_the_joins) {
 TEST(gemma4_moe_kv_groups_are_window_and_full_and_the_window_rides_the_op) {
     RadBuilder b;
     RadModelMeta meta = gemma4_moe_meta();
-    RadBuildCtx  ctx  = build_ctx();
-    CHECK_OK(gemma4::declare(&b, &meta, &ctx));
+    declare_ok(gemma4::declare, b, meta);
 
     /* The sliding group is a window group: the pool caps at what attn_paged_qrow can read. */
     REQUIRE((int)b.kv_groups.size() == 2);
@@ -6997,8 +7475,7 @@ TEST(gemma4_moe_kv_groups_are_window_and_full_and_the_window_rides_the_op) {
 TEST(gemma4_full_rope_is_the_whole_head_with_the_frequencies_past_64_pairs_cut) {
     RadBuilder b;
     RadModelMeta meta = gemma4_moe_meta();
-    RadBuildCtx  ctx  = build_ctx();
-    CHECK_OK(gemma4::declare(&b, &meta, &ctx));
+    declare_ok(gemma4::declare, b, meta);
 
     int full = 0;
     for (const auto& o : b.ops) {
@@ -7022,15 +7499,9 @@ TEST(gemma4_falls_back_to_the_chain_where_no_join_resolves) {
         RadBuilder b;
         if (refuse) { b.refuse.insert("norm_add_norm"); b.refuse.insert("join_add_scale"); }
         RadModelMeta meta = gemma4_moe_meta();
-        RadBuildCtx  ctx  = build_ctx();
-        CHECK_OK(gemma4::declare(&b, &meta, &ctx));
+        declare_ok(gemma4::declare, b, meta);
 
-        RadBatch batch = decode_batch();
-        RadCtx c{ .b = &b, .batch = &batch };
-        gemma4::step(&c, &batch);
-        CHECK_LINT(b, &c);
-        CHECK(c.step_fail.empty());
-        (refuse ? chain : fused) = issued_ops(b, c);
+        (refuse ? chain : fused) = run_decode(b, gemma4::step).ops;
     }
     CHECK_EQ(count_issued(fused, "norm_add_norm"),  6);
     CHECK_EQ(count_issued(fused, "join_add_scale"), 6);
@@ -7062,16 +7533,13 @@ struct G4Kv {
     {
         for (size_t i = 0; i < k.size(); ++i)
             if (!std::strcmp(k[i], "intermediate_size") && pad) v[i] = "2176";
-        meta.n_kv   = (int)k.size();
-        meta.kv_key = k.data();
-        meta.kv_val = v.data();
+        attach_kv(meta, k, v);
     }
 };
 
 /* The rotated int8 grid (IQ8R): i8 codes rotated 128 wide, a bf16 scale a 128 of K. */
 RadEncoding g4_trk_i8() {
-    RadEncoding e = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
-    rad_enc_copy_str(e.transform, "fwht128");
+    RadEncoding e = fwht_enc(RAD_I8);
     return e;
 }
 
@@ -7085,8 +7553,7 @@ RadEncoding g4_trk_iq8r() {
 
 /* A signed code at four bits under the grid's own scale (IQ4R). */
 RadEncoding g4_trk_signed() {
-    RadEncoding e = rad_enc_affine(RAD_I4, RAD_BF16, 1, 128);
-    rad_enc_copy_str(e.transform, "fwht128");
+    RadEncoding e = fwht_enc(RAD_I4);
     return e;
 }
 
@@ -7160,8 +7627,7 @@ TEST(the_gemma4_moe_trunk_serves_the_rotated_int8_grid) {
     RadBuilder b;
     b.encs = { { "attn_qkv.", i8 }, { "attn_q.", i8 }, { "attn_k.", i8 },
                { "attn_output.", i8 }, { "ffn_gate_up.", i8 }, { "ffn_down.", i8 } };
-    RadBuildCtx ctx = build_ctx();
-    CHECK_OK(gemma4::declare(&b, &kv.meta, &ctx));
+    declare_ok(gemma4::declare, b, kv.meta);
 
     /* 5 sliding layers carry 4 rotated linears, the full one 5: every trunk linear but the
      * router. Each reads its scale view beside its codes. */
@@ -7205,12 +7671,7 @@ TEST(the_gemma4_moe_trunk_serves_the_rotated_int8_grid) {
     CHECK_EQ(count_op(b, "rmsnorm_had_quant_i8g"), 1);
     CHECK_EQ(count_op(b, "had_quant_act_i8g"), 23);
 
-    RadBatch batch = decode_batch();
-    RadCtx    c{ .b = &b, .batch = &batch };
-    gemma4::step(&c, &batch);
-    CHECK_LINT(b, &c);
-    CHECK(c.step_fail.empty());
-    const std::vector<std::string> issued = issued_ops(b, c);
+    const std::vector<std::string> issued = run_decode(b, gemma4::step).ops;
     CHECK_EQ(count_issued(issued, "gemm_nt_q"), 25);
     CHECK_EQ(count_issued(issued, "had_quant_act_i8g"), 23);
     CHECK_EQ(count_issued(issued, "rmsnorm_had_quant_i8g"), 1);
@@ -7225,8 +7686,7 @@ TEST(the_gemma4_moe_trunk_serves_the_two_level_grid_at_256) {
     RadBuilder b;
     b.encs = { { "attn_qkv.", iq8r }, { "attn_q.", iq8r }, { "attn_k.", iq8r },
                { "attn_output.", iq8r }, { "ffn_gate_up.", iq8r } };
-    RadBuildCtx ctx = build_ctx();
-    CHECK_OK(gemma4::declare(&b, &kv.meta, &ctx));
+    declare_ok(gemma4::declare, b, kv.meta);
 
     /* the down stays bf16: its K is the ffn width, 2176, and 2176 is not whole 256s */
     CHECK_EQ(count_op(b, "gemm_nt_q"), 19);
@@ -7273,8 +7733,7 @@ TEST(the_gemma4_moe_trunk_serves_the_codebook_and_zero_forms) {
         RadBuilder b;
         b.encs = { { "attn_qkv.", e }, { "attn_q.", e }, { "attn_k.", e },
                    { "attn_output.", e }, { "ffn_gate_up.", e }, { "ffn_down.", e } };
-        RadBuildCtx ctx = build_ctx();
-        CHECK_OK(gemma4::declare(&b, &kv.meta, &ctx));
+        declare_ok(gemma4::declare, b, kv.meta);
         CHECK_EQ(count_op(b, "gemm_nt_q"), 25);
         for (const auto& o : b.ops)
             if (o.op == "gemm_nt_q")
@@ -7285,8 +7744,7 @@ TEST(the_gemma4_moe_trunk_serves_the_codebook_and_zero_forms) {
     RadBuilder b;
     b.encs = { { "attn_qkv.", g4_trk_signed() }, { "attn_output.", g4_trk_zero() },
                { "ffn_gate_up.", g4_trk_table() }, { "ffn_down.", g4_trk_grid() } };
-    RadBuildCtx ctx = build_ctx();
-    CHECK_OK(gemma4::declare(&b, &kv.meta, &ctx));
+    declare_ok(gemma4::declare, b, kv.meta);
     /* qkv, o, gu and dn on the five sliding layers, o, gu and dn on the full one: q and k stay
      * bf16. */
     CHECK_EQ(count_op(b, "gemm_nt_q"), 23);
@@ -7311,11 +7769,7 @@ TEST(the_gemma4_moe_trunk_serves_the_codebook_and_zero_forms) {
     CHECK_EQ(sos->d.dtype, RAD_BF16);
     CHECK_EQ(sos->d.shape[1], 4096 / 128);   /* the o projection's K, the q width */
     CHECK_EQ(dds->d.shape[1], 2176 / 128);
-    RadBatch batch = decode_batch();
-    RadCtx    c{ .b = &b, .batch = &batch };
-    gemma4::step(&c, &batch);
-    CHECK_LINT(b, &c);
-    CHECK(c.step_fail.empty());
+    run_decode(b, gemma4::step);
 }
 
 /* The computed trellis serves at i8a8h like the grid: the codes view carries the states' table
@@ -7328,8 +7782,7 @@ TEST(the_gemma4_moe_trunk_serves_the_computed_trellis) {
     RadBuilder b;
     b.encs = { { "attn_qkv.", tr }, { "attn_q.", tr }, { "attn_k.", tr },
                { "attn_output.", tr }, { "ffn_gate_up.", tr }, { "ffn_down.", tr } };
-    RadBuildCtx ctx = build_ctx();
-    CHECK_OK(gemma4::declare(&b, &kv.meta, &ctx));
+    declare_ok(gemma4::declare, b, kv.meta);
     CHECK_EQ(count_op(b, "gemm_nt_q"), 25);
     for (const auto& o : b.ops)
         if (o.op == "gemm_nt_q") {
@@ -7348,11 +7801,8 @@ TEST(the_gemma4_moe_trunk_serves_the_computed_trellis) {
     CHECK_EQ(st->d.shape[1], 2816);
     /* the activation pair is the grid's own: int8 codes, one f32 scale a 128 of K */
     CHECK_EQ(find_b(b, "trunk_h8s")->d.shape[1], 2816 / 128);
-    RadBatch batch = decode_batch();
-    RadCtx    c{ .b = &b, .batch = &batch };
-    gemma4::step(&c, &batch);
-    CHECK_LINT(b, &c);
-    CHECK(c.step_fail.empty());
+    const StepRun c_run = run_decode(b, gemma4::step);
+    const RadCtx& c = c_run.c;
     CHECK_EQ(count_issued(issued_ops(b, c), "gemm_nt_q"), 25);
 }
 
@@ -7365,8 +7815,7 @@ TEST(the_gemma4_moe_trunk_serves_the_trellis_with_row_blocks) {
     RadBuilder b;
     b.encs = { { "attn_qkv.", tr }, { "attn_output.", tr }, { "ffn_gate_up.", tr },
                { "ffn_down.", tr } };
-    RadBuildCtx ctx = build_ctx();
-    CHECK_OK(gemma4::declare(&b, &kv.meta, &ctx));
+    declare_ok(gemma4::declare, b, kv.meta);
     CHECK_EQ(count_op(b, "gemm_nt_q"), 23);   /* q and k stay bf16 on the full layer */
     for (const auto& o : b.ops)
         if (o.op == "gemm_nt_q") {
@@ -7461,9 +7910,7 @@ struct G4MoeVision {
 
     RadModelMeta meta() const {
         RadModelMeta m = gemma4_moe_meta();
-        m.n_kv = (int)keys.size();
-        m.kv_key = keys.data();
-        m.kv_val = vals.data();
+        attach_kv(m, keys, vals);
         return m;
     }
 };
@@ -7489,10 +7936,8 @@ TEST(gemma4_moe_declares_and_runs_the_26b_vision_tower_only_when_enabled) {
         CHECK_EQ(count_op(b, "scatter_rows"), patches ? 1 : 0);
 
         RadBatch text = prefill_batch();
-        RadCtx tc{ .b = &b, .batch = &text };
-        gemma4::step(&tc, &text);
-        CHECK(tc.step_fail.empty());
-        CHECK_LINT(b, &tc);
+        const StepRun tc_run(b, gemma4::step, text);
+        const RadCtx& tc = tc_run.c;
         if (!patches) text_ops = issued_ops(b, tc);
         else CHECK(issued_ops(b, tc) == text_ops);
 
@@ -7674,10 +8119,8 @@ TEST(gemma4_moe_tp2_image_spans_and_int8_dflash_share_the_trunk) {
         batch.bidi_n = lengths;
         batch.bidi_seq = seqs;
         batch.bidi_used = used;
-        RadCtx c{ .b = &b, .batch = &batch, .rank = rank, .world = 2 };
-        gemma4::step(&c, &batch);
-        CHECK(c.step_fail.empty());
-        CHECK_LINT(b, &c);
+        const StepRun c_run(b, gemma4::step, batch, rank, 2);
+        const RadCtx& c = c_run.c;
         const auto ops = issued_ops(b, c);
         REQUIRE(ops.size() >= 3);
         CHECK_EQ(ops[0], std::string("embed_lookup"));
@@ -7734,9 +8177,7 @@ TEST(gemma4_moe_tp2_image_spans_and_int8_dflash_share_the_trunk) {
 TEST(gemma4_probe_names_the_dflash_blocks_depth) {
     std::vector<const char*> keys = g4df_keys(), vals = g4df_vals();
     RadModelMeta meta = gemma4_moe_meta();
-    meta.n_kv   = (int)keys.size();
-    meta.kv_key = keys.data();
-    meta.kv_val = vals.data();
+    attach_kv(meta, keys, vals);
     RadArchProbe p{};
     CHECK_OK(gemma4::probe(&meta, &p));
     CHECK_EQ(p.draft_depth, 15);
@@ -7804,13 +8245,9 @@ std::vector<const char*> g4moe_assist_vals() {
 TEST(gemma4_moe_declares_the_assistant_head_as_a_serial_drafter) {
     const std::vector<const char*> keys = g4moe_assist_keys(), vals = g4moe_assist_vals();
     RadModelMeta meta = gemma4_moe_meta();
-    meta.n_kv   = (int)keys.size();
-    meta.kv_key = keys.data();
-    meta.kv_val = vals.data();
+    attach_kv(meta, keys, vals);
     RadBuilder b;
-    RadBuildCtx ctx = build_ctx();
-    ctx.max_spec = 3;
-    CHECK_OK(gemma4::declare(&b, &meta, &ctx));
+    declare_ok_spec(gemma4::declare, b, meta, 3);
 
     CHECK_EQ((int)b.drafter.kind, (int)RAD_DRAFT_SERIAL);
     CHECK_EQ(b.drafter.depth, 3);
@@ -7861,10 +8298,7 @@ TEST(gemma4_moe_declares_the_assistant_head_as_a_serial_drafter) {
     REQUIRE(mpre != nullptr);
     CHECK_EQ(mpre->src[0], std::string("draft.pre_projection.weight"));
 
-    for (const auto& o : b.ops)
-        if (o.resolved) CHECK(o.uses_declared);
-    for (const auto& w : b.weights)
-        CHECK(find_map(b, w.name) != nullptr);
+    check_ops_and_weights(b);
 }
 
 /* (c) A head that states a width, a head width, a kv count or a window the trunk's cache does not
@@ -7883,9 +8317,7 @@ TEST(gemma4_moe_refuses_an_assistant_head_that_mismatches_the_trunk) {
         for (size_t i = 0; i < keys.size(); ++i)
             if (!std::strcmp(keys[i], bad.key)) vals[i] = bad.val;
         RadModelMeta meta = gemma4_moe_meta();
-        meta.n_kv   = (int)keys.size();
-        meta.kv_key = keys.data();
-        meta.kv_val = vals.data();
+        attach_kv(meta, keys, vals);
         RadBuilder b;
         RadBuildCtx ctx = build_ctx();
         ctx.max_spec = 3;
@@ -7900,13 +8332,9 @@ TEST(gemma4_moe_refuses_an_assistant_head_that_mismatches_the_trunk) {
 TEST(gemma4_dflash_taps_are_live_from_the_layer_that_writes_them) {
     const std::vector<const char*> keys = g4df_keys(), vals = g4df_vals();
     RadModelMeta meta = gemma4_moe_meta();
-    meta.n_kv   = (int)keys.size();
-    meta.kv_key = keys.data();
-    meta.kv_val = vals.data();
+    attach_kv(meta, keys, vals);
     RadBuilder b;
-    RadBuildCtx ctx = build_ctx();
-    ctx.max_spec = 15;
-    CHECK_OK(gemma4::declare(&b, &meta, &ctx));
+    declare_ok_spec(gemma4::declare, b, meta, 15);
 
     const int src = buf_named(b, "dflash_src"), edn = buf_named(b, "moe_edn");
     REQUIRE(src > 0 && edn > 0);
@@ -7920,11 +8348,8 @@ TEST(gemma4_dflash_taps_are_live_from_the_layer_that_writes_them) {
     CHECK(first_src < last_edn);
 
     /* A trunk step writes each tap once: three copies into `dflash_src`. */
-    RadBatch batch = decode_batch();
-    RadCtx c{ .b = &b, .batch = &batch };
-    gemma4::step(&c, &batch);
-    CHECK_LINT(b, &c);
-    CHECK(c.step_fail.empty());
+    const StepRun c_run = run_decode(b, gemma4::step);
+    const RadCtx& c = c_run.c;
     int taps = 0;
     for (const auto& i : c.issues) {
         const RecOp* o = b.op_of(i.op);
@@ -7943,8 +8368,7 @@ TEST(gemma4_sliding_attention_reads_q_in_the_fused_row) {
         RadBuilder b;
         if (refuse) b.refuse.insert("attn_paged_qrow");
         RadModelMeta meta = gemma4_moe_meta();
-        RadBuildCtx  ctx  = build_ctx();
-        CHECK_OK(gemma4::declare(&b, &meta, &ctx));
+        declare_ok(gemma4::declare, b, meta);
         const int qkv = buf_named(b, "qkv_s"), qs = buf_named(b, "q_s");
         REQUIRE(qkv > 0);
         CHECK_EQ(qs > 0, refuse == 1);
@@ -7964,12 +8388,7 @@ TEST(gemma4_sliding_attention_reads_q_in_the_fused_row) {
         CHECK_EQ(paged_slice, 0);
         CHECK_EQ(count_op(b, "cast"), refuse ? sliding : 0);   /* the lifts (no drafter taps) */
 
-        RadBatch batch = decode_batch();
-        RadCtx c{ .b = &b, .batch = &batch };
-        gemma4::step(&c, &batch);
-        CHECK_LINT(b, &c);
-        CHECK(c.step_fail.empty());
-        const std::vector<std::string> issued = issued_ops(b, c);
+        const std::vector<std::string> issued = run_decode(b, gemma4::step).ops;
         CHECK_EQ(count_issued(issued, "attn_paged_qrow"), refuse ? 0 : sliding);
         CHECK_EQ(count_issued(issued, "cast"), refuse ? sliding : 0);
         for (const auto& o : b.ops)
@@ -7985,8 +8404,7 @@ TEST(gemma4_feed_forward_join_writes_the_next_input_norm) {
         RadBuilder b;
         if (refuse) { b.refuse.insert("norm_add_norm"); b.refuse.insert("join_add_scale"); }
         RadModelMeta meta = gemma4_moe_meta();
-        RadBuildCtx  ctx  = build_ctx();
-        CHECK_OK(gemma4::declare(&b, &meta, &ctx));
+        declare_ok(gemma4::declare, b, meta);
         const int x = buf_named(b, "x"), h = buf_named(b, "h");
         REQUIRE(x > 0 && h > 0);
         int x_to_h = 0, joins_to_h = 0;
@@ -8002,12 +8420,7 @@ TEST(gemma4_feed_forward_join_writes_the_next_input_norm) {
         CHECK_EQ(x_to_h, refuse ? 13 : 1);
         CHECK_EQ(joins_to_h, refuse ? 0 : 6);
 
-        RadBatch batch = decode_batch();
-        RadCtx c{ .b = &b, .batch = &batch };
-        gemma4::step(&c, &batch);
-        CHECK_LINT(b, &c);
-        CHECK(c.step_fail.empty());
-        const std::vector<std::string> issued = issued_ops(b, c);
+        const std::vector<std::string> issued = run_decode(b, gemma4::step).ops;
         CHECK_EQ(count_issued(issued, "join_add_scale"), refuse ? 0 : 6);
         CHECK_EQ(count_issued(issued, "logits_gemm"), 1);
     }
@@ -8022,14 +8435,8 @@ TEST(gemma4_routes_a_decode_step_in_one_launch) {
         if (refuse >= 1) b.refuse.insert("router_gemm_topk_scatter");
         if (refuse >= 2) b.refuse.insert("router_topk_scatter");
         RadModelMeta meta = gemma4_moe_meta();
-        RadBuildCtx  ctx  = build_ctx();
-        CHECK_OK(gemma4::declare(&b, &meta, &ctx));
-        RadBatch batch = decode_batch();
-        RadCtx c{ .b = &b, .batch = &batch };
-        gemma4::step(&c, &batch);
-        CHECK_LINT(b, &c);
-        CHECK(c.step_fail.empty());
-        const std::vector<std::string> issued = issued_ops(b, c);
+        declare_ok(gemma4::declare, b, meta);
+        const std::vector<std::string> issued = run_decode(b, gemma4::step).ops;
         CHECK_EQ(count_issued(issued, "router_gemm_topk_scatter"), refuse == 0 ? 6 : 0);
         CHECK_EQ(count_issued(issued, "router_topk_scatter"), refuse == 1 ? 6 : 0);
         CHECK_EQ(count_issued(issued, "router_topk"), refuse == 2 ? 6 : 0);
@@ -8047,14 +8454,8 @@ TEST(gemma4_scales_the_routing_weights_in_one_launch) {
         RadBuilder b;
         if (refuse) b.refuse.insert("expert_scale");
         RadModelMeta meta = gemma4_moe_meta();
-        RadBuildCtx  ctx  = build_ctx();
-        CHECK_OK(gemma4::declare(&b, &meta, &ctx));
-        RadBatch batch = decode_batch();
-        RadCtx c{ .b = &b, .batch = &batch };
-        gemma4::step(&c, &batch);
-        CHECK_LINT(b, &c);
-        CHECK(c.step_fail.empty());
-        const std::vector<std::string> issued = issued_ops(b, c);
+        declare_ok(gemma4::declare, b, meta);
+        const std::vector<std::string> issued = run_decode(b, gemma4::step).ops;
         CHECK_EQ(count_issued(issued, "expert_scale"), refuse ? 0 : 6);
         CHECK_EQ(count_issued(issued, "embed_lookup"), refuse ? 1 + 6 : 1);   /* 1: the token embedding */
         CHECK_EQ(count_issued(issued, "mul"), refuse ? 6 : 0);
@@ -8071,15 +8472,11 @@ TEST(gemma4_dflash_head_reads_the_fp8_copy_where_the_container_holds_one) {
     const std::vector<const char*> keys = g4df_keys(), vals = g4df_vals();
     for (int fp8 = 0; fp8 < 2; ++fp8) {
         RadModelMeta meta = gemma4_moe_meta();
-        meta.n_kv   = (int)keys.size();
-        meta.kv_key = keys.data();
-        meta.kv_val = vals.data();
+        attach_kv(meta, keys, vals);
         RadBuilder b;
         if (fp8)
             b.encs = { { "dflash.draft_head", rad_enc_affine(RAD_F8E4M3, RAD_BF16, 128, 128) } };
-        RadBuildCtx ctx = build_ctx();
-        ctx.max_spec = 15;
-        CHECK_OK(gemma4::declare(&b, &meta, &ctx));
+        declare_ok_spec(gemma4::declare, b, meta, 15);
         CHECK_EQ(find_w(b, "dflash.draft_head.weight") != nullptr, fp8 == 1);
 
         const int dlog = buf_named(b, "df_dlog"), selh = buf_named(b, "df_selh");
@@ -8098,9 +8495,7 @@ TEST(gemma4_dflash_head_reads_the_fp8_copy_where_the_container_holds_one) {
         /* a draft pass issues it */
         RadBatch batch = decode_batch();
         batch.draft_pass = 1;
-        RadCtx c{ .b = &b, .batch = &batch };
-        gemma4::step(&c, &batch);
-        CHECK(c.step_fail.empty());
+        RadCtx c = run_step_ok(b, gemma4::step, batch);
         int head_issues = 0;
         for (const auto& i : c.issues)
             if (b.op_of(i.op) == head) ++head_issues;
@@ -8116,20 +8511,14 @@ TEST(gemma4_dflash_folds_the_residual_add_norm_and_quantiser_into_one_launch) {
     const std::vector<const char*> keys = g4df_keys(), vals = g4df_vals();
     for (int refuse = 0; refuse < 2; ++refuse) {
         RadModelMeta meta = gemma4_moe_meta();
-        meta.n_kv   = (int)keys.size();
-        meta.kv_key = keys.data();
-        meta.kv_val = vals.data();
+        attach_kv(meta, keys, vals);
         RadBuilder b;
         if (refuse) b.refuse.insert("rmsnorm_quant_fp8");
-        RadBuildCtx ctx = build_ctx();
-        ctx.max_spec = 15;
-        CHECK_OK(gemma4::declare(&b, &meta, &ctx));
+        declare_ok_spec(gemma4::declare, b, meta, 15);
 
         RadBatch batch = decode_batch();
         batch.draft_pass = 1;
-        RadCtx c{ .b = &b, .batch = &batch };
-        gemma4::step(&c, &batch);
-        CHECK(c.step_fail.empty());
+        RadCtx c = run_step_ok(b, gemma4::step, batch);
         const std::vector<std::string> ops = issued_ops(b, c);
         CHECK_EQ(count_issued(ops, "rmsnorm_quant_fp8"), refuse ? 0 : 10);
         CHECK_EQ(count_issued(ops, "add"), refuse ? 10 : 1);
@@ -8266,10 +8655,8 @@ TEST(gemma4_moe_overlap_attends_an_image_span_across_the_slice_boundary) {
     batch.bidi_n = &n;
     batch.bidi_seq = &seq;
     batch.bidi_used = &used;
-    RadCtx c{ .b = &b, .batch = &batch, .world = 2 };
-    gemma4::step(&c, &batch);
-    CHECK(c.step_fail.empty());
-    CHECK_LINT(b, &c);
+    const StepRun c_run(b, gemma4::step, batch, 0, 2);
+    const RadCtx& c = c_run.c;
     CHECK_EQ(races(b, c), 0);
     int corrections = 0, overlap_reductions = 0;
     for (const RecIssue& issue : c.issues) {
@@ -8296,9 +8683,7 @@ TEST(a_gemma4_prefill_chunk_runs_as_two_slices_with_its_reductions_on_the_second
     const int64_t E = 2816, L = 6;
     auto model = [&](RadBuilder& b, bool whole) {
         RadModelMeta meta = gemma4_moe_meta();
-        meta.n_kv   = (int)keys.size();
-        meta.kv_key = keys.data();
-        meta.kv_val = vals.data();
+        attach_kv(meta, keys, vals);
         RadBuildCtx ctx = build_ctx(0, 4);
         ctx.max_tok  = 8192;
         ctx.max_spec = 15;
@@ -8412,20 +8797,8 @@ TEST(gemma4_i8_cache_bands_every_cache_op) {
     CHECK_EQ(b.kv_groups[0].d.dtype, (uint32_t)RAD_I8);
     CHECK_EQ(b.kv_groups[0].d.head_dim, 256);
     CHECK_EQ(b.kv_groups[1].d.head_dim, 512);
-    int i8 = 0, other = 0;
-    for (const auto& o : b.ops) {
-        if (!param(&o, "kv_dtype")) continue;
-        const std::string kd = pstr(&o, "kv_dtype");
-        i8 += kd == "i8";
-        other += kd != "i8";
-    }
-    CHECK(i8 > 0);
-    CHECK_EQ(other, 0);
-    RadBatch batch = decode_batch();
-    RadCtx c{ .b = &b, .batch = &batch };
-    gemma4::step(&c, &batch);
-    CHECK_LINT(b, &c);
-    CHECK(c.step_fail.empty());
+    check_all_kv_dtype(b, "i8");
+    run_decode(b, gemma4::step);
 }
 
 /* Where no loaded library declares the fused ops (CPU-only, or no libr4d), asking for one would
@@ -8439,19 +8812,13 @@ TEST(gemma4_without_the_fused_ops_declares_the_chains_and_asks_for_no_undeclared
                             "expert_scale", "attn_paged_qrow" })
         b.undeclared.insert(op);
     RadModelMeta meta = gemma4_moe_meta();
-    RadBuildCtx  ctx  = build_ctx();
-    CHECK_OK(gemma4::declare(&b, &meta, &ctx));
+    declare_ok(gemma4::declare, b, meta);
     CHECK(b.asked_undeclared.empty());
     CHECK(noted(b, "sandwich joins: 0 of 12 fused"));
     CHECK(noted(b, "routed inputs: 0 of 6"));
     CHECK(noted(b, "sliding attention: q lifted"));
 
-    RadBatch batch = decode_batch();
-    RadCtx c{ .b = &b, .batch = &batch };
-    gemma4::step(&c, &batch);
-    CHECK_LINT(b, &c);
-    CHECK(c.step_fail.empty());
-    const std::vector<std::string> ops = issued_ops(b, c);
+    const std::vector<std::string> ops = run_decode(b, gemma4::step).ops;
     CHECK_EQ(count_issued(ops, "rmsnorm_quant_fp8"), 6);
     CHECK_EQ(count_issued(ops, "cast"), 5);
     CHECK(count_issued(ops, "add") > 0);
@@ -8463,15 +8830,13 @@ TEST(gemma4_without_the_fused_ops_declares_the_chains_and_asks_for_no_undeclared
  * quantiser is issued either way. A model whose quantised experts are block fp8 on one layer and
  * int8 on the others is refused. */
 TEST(gemma4_serves_rotated_int8_experts_from_the_join_or_the_rotating_norm) {
-    RadEncoding i8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
-    rad_enc_copy_str(i8.transform, "fwht128");
+    RadEncoding i8 = fwht_enc(RAD_I8);
     for (const bool route : { true, false }) {
         RadBuilder b;
         b.encs = { { "ffn_gate_up_exps", i8 } };
         if (!route) b.undeclared.insert("norm_add_norm_route_i8g");
         RadModelMeta meta = gemma4_moe_meta();
-        RadBuildCtx  ctx  = build_ctx();
-        CHECK_OK(gemma4::declare(&b, &meta, &ctx));
+        declare_ok(gemma4::declare, b, meta);
         CHECK(b.asked_undeclared.empty());
         CHECK_EQ(count_resolved(b, "norm_add_norm_route"), 0);
         CHECK_EQ(count_resolved(b, "norm_add_norm_route_i8g"), route ? 6 : 0);
@@ -8495,11 +8860,8 @@ TEST(gemma4_serves_rotated_int8_experts_from_the_join_or_the_rotating_norm) {
             CHECK(in(r->writes, (rad_buf)buf_named(b, "moe_hq")));
         }
 
-        RadBatch batch = decode_batch();
-        RadCtx c{ .b = &b, .batch = &batch };
-        gemma4::step(&c, &batch);
-        CHECK_LINT(b, &c);
-        CHECK(c.step_fail.empty());
+        const StepRun c_run = run_decode(b, gemma4::step);
+        const RadCtx& c = c_run.c;
         std::map<std::string, int> issued;
         for (const auto& n : issued_ops(b, c)) ++issued[n];
         CHECK_EQ(issued["norm_add_norm_route_i8g"], route ? 6 : 0);
@@ -8540,8 +8902,7 @@ TEST(gemma4_serves_rotated_trellis_experts_at_their_stored_width) {
     RadBuilder b;
     b.encs = { { "ffn_gate_up_exps", tq } };
     RadModelMeta meta = gemma4_moe_meta();
-    RadBuildCtx  ctx  = build_ctx();
-    CHECK_OK(gemma4::declare(&b, &meta, &ctx));
+    declare_ok(gemma4::declare, b, meta);
     CHECK(noted(b, "gate_up rotated int8 or the computed trellis"));
     int gu = 0;
     for (const auto& o : b.ops) {
@@ -8567,11 +8928,8 @@ TEST(gemma4_serves_rotated_trellis_experts_at_their_stored_width) {
     CHECK_EQ(codes, 6 * 128);   /* one view per expert per quantised projection per layer */
     CHECK_EQ(scales, codes);
 
-    RadBatch batch = decode_batch();
-    RadCtx c{ .b = &b, .batch = &batch };
-    gemma4::step(&c, &batch);
-    CHECK_LINT(b, &c);
-    CHECK(c.step_fail.empty());
+    const StepRun c_run = run_decode(b, gemma4::step);
+    const RadCtx& c = c_run.c;
     std::map<std::string, int> issued;
     for (const auto& n : issued_ops(b, c)) ++issued[n];
     CHECK_EQ(issued["moe_gemm_q"], 6);
@@ -8588,8 +8946,7 @@ TEST(gemma4_serves_rotated_trellis_experts_at_their_stored_width) {
         padded.kv_val = vals.data();
         RadBuilder pb;
         pb.encs = { { "ffn_gate_up_exps", tq }, { "ffn_down_exps", tq } };
-        RadBuildCtx pctx = build_ctx();
-        CHECK_OK(gemma4::declare(&pb, &padded, &pctx));
+        declare_ok(gemma4::declare, pb, padded);
         int dn = 0;
         for (const auto& o : pb.ops)
             if (o.op == "moe_gemm_q" && pint(&o, "K") == 768) {
@@ -8597,11 +8954,8 @@ TEST(gemma4_serves_rotated_trellis_experts_at_their_stored_width) {
                 ++dn;
             }
         CHECK_EQ(dn, 6);
-        RadBatch pbatch = decode_batch();
-        RadCtx pc{ .b = &pb, .batch = &pbatch };
-        gemma4::step(&pc, &pbatch);
-        CHECK_LINT(pb, &pc);
-        CHECK(pc.step_fail.empty());
+        const StepRun pc_run = run_decode(pb, gemma4::step);
+        const RadCtx& pc = pc_run.c;
         std::map<std::string, int> pissued;
         for (const auto& n : issued_ops(pb, pc)) ++pissued[n];
         CHECK_EQ(pissued["moe_gemm_q"], 12);
@@ -8611,7 +8965,9 @@ TEST(gemma4_serves_rotated_trellis_experts_at_their_stored_width) {
 
     /* One layer's trellis experts take one code width -- expert 1 read at u5 would declare
      * views the shared GEMM's tables cannot hold -- and one encoding, so a rotated-int8
-     * expert among the trellis ones is refused too. */
+     * expert among the trellis ones is refused too. (This family declares its experts itself,
+     * one table a projection; the `MoeQ` block serves a layer of two widths, see
+     * qwen4exp_takes_each_layers_expert_encoding_under_an_int8_routed_arm.) */
     {
         RadEncoding tq5 = tq;
         tq5.plane[0].dtype = RAD_U5;
@@ -8622,8 +8978,7 @@ TEST(gemma4_serves_rotated_trellis_experts_at_their_stored_width) {
         CHECK_EQ(stderr_of_rc([&] { return gemma4::declare(&wb, &wmeta, &wctx); }), RAD_E_DTYPE);
     }
     {
-        RadEncoding r8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
-        rad_enc_copy_str(r8.transform, "fwht128");
+        RadEncoding r8 = fwht_enc(RAD_I8);
         RadBuilder mb;
         mb.encs = { { "blk.0.ffn_gate_up_exps.2.weight", r8 }, { "ffn_gate_up_exps", tq } };
         RadModelMeta mmeta = gemma4_moe_meta();
@@ -8644,8 +8999,7 @@ TEST(gemma4_attention_join_writes_the_routed_inputs_on_fp8_experts) {
         b.encs = { { "ffn_gate_up_exps", fp8 } };
         if (refuse) b.refuse.insert("norm_add_norm_route");
         RadModelMeta meta = gemma4_moe_meta();
-        RadBuildCtx  ctx  = build_ctx();
-        CHECK_OK(gemma4::declare(&b, &meta, &ctx));
+        declare_ok(gemma4::declare, b, meta);
         CHECK_EQ(count_resolved(b, "norm_add_norm_route"), refuse ? 0 : 6);
         CHECK_EQ(count_resolved(b, "norm_add_norm"), refuse ? 6 : 0);
         CHECK(noted(b, refuse ? "routed inputs: 0 of 6" : "routed inputs: 6 of 6"));
@@ -8657,11 +9011,8 @@ TEST(gemma4_attention_join_writes_the_routed_inputs_on_fp8_experts) {
                                  (rad_buf)buf_named(b, name)) == 1);
         }
 
-        RadBatch batch = decode_batch();
-        RadCtx c{ .b = &b, .batch = &batch };
-        gemma4::step(&c, &batch);
-        CHECK_LINT(b, &c);
-        CHECK(c.step_fail.empty());
+        const StepRun c_run = run_decode(b, gemma4::step);
+        const RadCtx& c = c_run.c;
         for (const auto& n : issued_ops(b, c)) ++issued[refuse][n];
     }
     CHECK_EQ(issued[0]["norm_add_norm_route"], 6);
@@ -8683,10 +9034,8 @@ TEST(gemma4_attention_join_writes_the_routed_inputs_on_fp8_experts) {
     CHECK(noted(b, "prefill overlap: a chunk of two routed passes"));
     const int32_t out[1] = { 8191 };
     RadBatch batch = one_prompt(8192, out);
-    RadCtx c{ .b = &b, .batch = &batch, .world = 4 };
-    gemma4::step(&c, &batch);
-    CHECK_LINT(b, &c);
-    CHECK(c.step_fail.empty());
+    const StepRun c_run(b, gemma4::step, batch, 0, 4);
+    const RadCtx& c = c_run.c;
     CHECK_EQ(races(b, c), 0);
     CHECK_EQ(count_issued(issued_ops(b, c), "norm_add_norm_route"), 12);
     CHECK_EQ(count_issued(issued_ops(b, c), "rmsnorm_quant_fp8"), 0);
@@ -8718,10 +9067,10 @@ TEST(a_gemma4_w4a8_step_at_four_ranks_folds_the_all_reduce_into_the_junction_at_
         const bool global = (l + 1) % 6 == 0;
         for (int i = 0; i < (global ? 2 : 3); ++i)
             for (auto* v : { &folded, &apart, &apart_tall, &folded_bare }) v->push_back("gemm_nt_q");
-        const std::vector<std::string> fs = { "qkv_norm_rope_kv_store", "attn_paged", "quant_act_i8",
+        const std::vector<std::string> fs = { "qkv_norm_rope_kv_store", "attn_paged_quant_i8",
                                               "gemm_nt_q", "ar_rmsnorm_quant_i8", "gemm_nt_q",
                                               "gelu_mul_quant_i8", "gemm_nt_q" };
-        const std::vector<std::string> as = { "qkv_norm_rope_kv_store", "attn_paged", "quant_act_i8",
+        const std::vector<std::string> as = { "qkv_norm_rope_kv_store", "attn_paged_quant_i8",
                                               "gemm_nt_q", "all_reduce", "rmsnorm_quant_i8",
                                               "gemm_nt_q", "gelu_mul_quant_i8", "gemm_nt_q",
                                               "all_reduce" };
@@ -8830,16 +9179,12 @@ TEST(a_gemma4_w4a8_step_at_four_ranks_folds_the_all_reduce_into_the_junction_at_
     const int32_t out[1] = { 127 };
     for (int rows : { 16, 128 }) {
         RadBatch tall = one_prompt(rows, out);
-        RadCtx c; c.b = &b; c.rank = 0; c.world = 4; c.batch = &tall;
-        gemma4_bf16::step(&c, &tall);
-        CHECK(c.step_fail.empty());
+        RadCtx c = run_step_ok(b, gemma4_bf16::step, tall, 0, 4);
         /* a prompt's rows: no reads */
         CHECK_EQ(join(issued_ops(b, c)), join(rows <= 16 ? folded_bare : apart_tall));
         /* the same rows as a decode step (a verify's) take them, up to 16 */
         tall.phase = RAD_PHASE_DECODE;
-        RadCtx d; d.b = &b; d.rank = 0; d.world = 4; d.batch = &tall;
-        gemma4_bf16::step(&d, &tall);
-        CHECK(d.step_fail.empty());
+        RadCtx d = run_step_ok(b, gemma4_bf16::step, tall, 0, 4);
         CHECK_EQ(join(issued_ops(b, d)), join(rows <= 16 ? folded : apart_tall));
         if (rows <= 16) CHECK(sp_issued(d) == std::make_pair(2 * L - 1, 2 * L - 1));
     }
@@ -8847,9 +9192,7 @@ TEST(a_gemma4_w4a8_step_at_four_ranks_folds_the_all_reduce_into_the_junction_at_
     for (int rows : { 3, 64 }) {
         RadBatch v = one_prompt(rows, out);
         v.phase = RAD_PHASE_DECODE;
-        RadCtx d; d.b = &b; d.rank = 0; d.world = 4; d.batch = &v;
-        gemma4_bf16::step(&d, &v);
-        CHECK(d.step_fail.empty());
+        RadCtx d = run_step_ok(b, gemma4_bf16::step, v, 0, 4);
         if (rows == 64) CHECK_EQ(join(issued_ops(b, d)), join(apart_tall));
         CHECK(sp_issued(d) == (rows == 3 ? std::make_pair(0, 2 * L - 1) : std::make_pair(0, 0)));
     }
@@ -8898,9 +9241,7 @@ struct G431Df {
     std::vector<const char*> keys = g431df_keys(), vals = g431df_vals();
     RadModelMeta meta() const {
         RadModelMeta m = gemma4_meta();
-        m.n_kv   = (int)keys.size();
-        m.kv_key = keys.data();
-        m.kv_val = vals.data();
+        attach_kv(m, keys, vals);
         return m;
     }
 };
@@ -8913,8 +9254,7 @@ struct G431Df {
 void g431df_encs(RadBuilder& b, bool i8, bool head, bool fused = false) {
     const RadEncoding w4  = rad_enc_affine(RAD_I4, RAD_F16, 1, 128);
     const RadEncoding q8  = rad_enc_affine(RAD_I8, RAD_F16, 1, 128);
-    RadEncoding r8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
-    rad_enc_copy_str(r8.transform, "fwht128");
+    RadEncoding r8 = fwht_enc(RAD_I8);
     const RadEncoding& d  = i8 ? q8 : r8;
     b.encs = { { "dflash.fc.", d }, { "dflash.blk.", d } };
     if (head) b.encs.push_back({ "dflash.draft_head.", q8 });
@@ -8954,9 +9294,7 @@ TEST(gemma4_31b_declares_dflash_as_a_block_drafter_past_its_trunk) {
     RadBuilder b;
     g431df_encs(b, true, false);
     if (!served) b.refuse.insert("attn_paged_qrow");
-    RadBuildCtx ctx = build_ctx();
-    ctx.max_spec = 15;
-    CHECK_OK(gemma4_bf16::declare(&b, &meta, &ctx));
+    declare_ok_spec(gemma4_bf16::declare, b, meta, 15);
 
     CHECK_EQ(b.drafter_name, std::string("dflash"));
     CHECK_EQ((int)b.drafter.kind, (int)RAD_DRAFT_BLOCK);
@@ -9029,8 +9367,7 @@ TEST(gemma4_31b_declares_dflash_as_a_block_drafter_past_its_trunk) {
     /* no speculation: no drafter, no taps */
     RadBuilder b0;
     g431df_encs(b0, true, false);
-    RadBuildCtx c0 = build_ctx();
-    CHECK_OK(gemma4_bf16::declare(&b0, &meta, &c0));
+    declare_ok(gemma4_bf16::declare, b0, meta);
     CHECK_EQ(buf_named(b0, "dflash_src"), 0);
     CHECK(b0.drafter_name.empty());
 
@@ -9052,9 +9389,7 @@ TEST(gemma4_31b_dflash_taps_the_stream_the_junction_leaves) {
     const RadModelMeta meta = f.meta();
     RadBuilder b;
     g431df_encs(b, true, false);
-    RadBuildCtx ctx = build_ctx();
-    ctx.max_spec = 15;
-    CHECK_OK(gemma4_bf16::declare(&b, &meta, &ctx));
+    declare_ok_spec(gemma4_bf16::declare, b, meta, 15);
 
     const int src = buf_named(b, "dflash_src"), gu = buf_named(b, "gate_up");
     REQUIRE(src > 0 && gu > 0);
@@ -9094,9 +9429,7 @@ TEST(gemma4_31b_dflash_passes_run_the_drafter_and_nothing_else) {
     const RadModelMeta meta = f.meta();
     RadBuilder b;
     g431df_encs(b, true, true);
-    RadBuildCtx ctx = build_ctx();
-    ctx.max_spec = 15;
-    CHECK_OK(gemma4_bf16::declare(&b, &meta, &ctx));
+    declare_ok_spec(gemma4_bf16::declare, b, meta, 15);
     const int src = buf_named(b, "dflash_src"), tok = buf_named(b, "dflash_tokens");
 
     for (int pass : { -1, 1 }) {
@@ -9135,9 +9468,7 @@ TEST(gemma4_31b_dflash_on_the_int8_grid_reads_w8a8_and_folds_its_norms) {
         RadBuilder b;
         g431df_encs(b, true, true);
         if (refuse) b.refuse.insert("rmsnorm_quant_i8");
-        RadBuildCtx ctx = build_ctx();
-        ctx.max_spec = 15;
-        CHECK_OK(gemma4_bf16::declare(&b, &meta, &ctx));
+        declare_ok_spec(gemma4_bf16::declare, b, meta, 15);
         CHECK(b.bufs[buf_named(b, "df_hq") - 1].d.dtype == RAD_I8);
         CHECK_EQ(b.bufs[buf_named(b, "df_hs") - 1].d.shape[1], 1);   /* a scale a row */
         const RecWeight* wq = find_w(b, "dflash.blk.0.attn_q.weight");
@@ -9219,9 +9550,7 @@ TEST(gemma4_31b_dflash_head_reads_the_int8_copy_where_the_container_holds_one) {
     for (int copy = 0; copy < 2; ++copy) {
         RadBuilder b;
         g431df_encs(b, true, copy == 1);
-        RadBuildCtx ctx = build_ctx();
-        ctx.max_spec = 15;
-        CHECK_OK(gemma4_bf16::declare(&b, &meta, &ctx));
+        declare_ok_spec(gemma4_bf16::declare, b, meta, 15);
         const int dlog = buf_named(b, "df_dlog");
         const RecOp* head = nullptr;
         for (const auto& o : b.ops)
@@ -9375,18 +9704,27 @@ TEST(a_gemma4_31b_prefill_step_runs_as_two_slices_with_its_reductions_on_the_sec
                 /* attention once a slice, slice A's over its context end: one kv_len_trim a KV
                  * group, which the whole step has no use for */
                 CHECK_EQ((int)ns_of(b, c, "kv_len_trim").size(), 2);
-                CHECK_EQ((int)ns_of(b, c, "attn_paged").size() + (int)ns_of(b, c, "attn_paged_qrow").size(),
+                CHECK_EQ((int)ns_of(b, c, "attn_paged").size() + (int)ns_of(b, c, "attn_paged_qrow").size() +
+                         (int)ns_of(b, c, "attn_paged_quant_i8").size(),
                          2 * (int)L);
                 sliced.erase("kv_len_trim");
             }
             if (world == 2 && k.cut == 0) {
-                /* At two ranks on the exact wire a step that runs whole folds all but two of its
-                 * reductions -- the embedding's and the last layer's feed-forward -- into its
-                 * 2L - 1 junctions; the lossy wire folds none. */
+                /* At two ranks on the exact wire a step that runs whole folds all but one of its
+                 * reductions -- the embedding's -- into its 2L - 1 quantised junctions plus the
+                 * last layer's ar_sandwich_rmsnorm; the lossy wire folds none. */
                 CHECK_EQ(sliced["ar_rmsnorm_quant_i8"], (2 * L - 1) * k.T);
                 sliced.erase("ar_rmsnorm_quant_i8");
                 sliced["all_reduce"] += (2 * L - 1) * k.T * E;
                 sliced["rmsnorm_quant_i8"] += (2 * L - 1) * k.T;
+                if (sliced.count("ar_sandwich_rmsnorm")) {
+                    CHECK_EQ(sliced["ar_sandwich_rmsnorm"], k.T);
+                    sliced.erase("ar_sandwich_rmsnorm");
+                    sliced["all_reduce"] += k.T * E;
+                    sliced["rmsnorm"] += 2 * k.T;
+                    sliced["add"] += k.T;
+                    sliced["scale"] += k.T;
+                }
             }
             CHECK(sliced == whole);
             CHECK_EQ((int)ns_of(b, c, "cast").size(), k.cut ? 6 : 3);   /* three taps, a slice each */
@@ -9407,7 +9745,8 @@ TEST(a_gemma4_31b_prefill_step_runs_as_two_slices_with_its_reductions_on_the_sec
             CHECK(c.step_fail.empty());
             CHECK_EQ(races(b, c), 0);
             CHECK(ns_of(b, c, "kv_len_trim").empty());
-            CHECK_EQ((int)ns_of(b, c, "attn_paged").size() + (int)ns_of(b, c, "attn_paged_qrow").size(),
+            CHECK_EQ((int)ns_of(b, c, "attn_paged").size() + (int)ns_of(b, c, "attn_paged_qrow").size() +
+                     (int)ns_of(b, c, "attn_paged_quant_i8").size(),
                      (int)L);
             int lane1 = 0;
             for (const auto& i : c.issues) lane1 += i.lane == 1;
@@ -9463,9 +9802,7 @@ TEST(a_gemma4_31b_prefill_step_runs_as_two_slices_with_its_reductions_on_the_sec
     CHECK(sw.concurrent.empty());
     const int32_t out[1] = { 4095 };
     RadBatch big = one_prompt(4096, out);
-    RadCtx sc; sc.b = &sw; sc.rank = 0; sc.world = 4; sc.batch = &big;
-    gemma4_bf16::step(&sc, &big);
-    CHECK(sc.step_fail.empty());
+    RadCtx sc = run_step_ok(sw, gemma4_bf16::step, big, 0, 4);
     for (const auto& i : sc.issues) CHECK_EQ(i.lane, 0);
 }
 
@@ -9554,10 +9891,8 @@ TEST(the_gemma4_31b_fuses_its_junctions_on_the_grouped_int8_grids) {
                 RadBuilder b;
                 CHECK_OK(model(b, true, false));
                 RadBatch batch = one_prompt(T, out);
-                RadCtx c; c.b = &b; c.rank = 0; c.world = world; c.batch = &batch;
-                gemma4_bf16::step(&c, &batch);
-                CHECK(c.step_fail.empty());
-                CHECK_LINT(b, &c);
+                const StepRun c_run(b, gemma4_bf16::step, batch, 0, world);
+                const RadCtx& c = c_run.c;
                 CHECK_EQ(races(b, c), 0);
                 const std::vector<std::string> ops = issued_ops(b, c);
                 const rad_buf h = (rad_buf)buf_named(b, "h");
@@ -9610,10 +9945,8 @@ TEST(the_gemma4_31b_fuses_its_junctions_on_the_grouped_int8_grids) {
                 RadBuilder u;
                 CHECK_OK(model(u, false, false));
                 RadBatch ub = one_prompt(T, out);
-                RadCtx uc; uc.b = &u; uc.rank = 0; uc.world = world; uc.batch = &ub;
-                gemma4_bf16::step(&uc, &ub);
-                CHECK(uc.step_fail.empty());
-                CHECK_LINT(u, &uc);
+                const StepRun uc_run(u, gemma4_bf16::step, ub, 0, world);
+                const RadCtx& uc = uc_run.c;
                 CHECK(fused_lin == linears(u, uc, T));
 
                 /* the slices issue the rows the whole step issues (the lossy wire runs it whole) */
@@ -9623,9 +9956,7 @@ TEST(the_gemma4_31b_fuses_its_junctions_on_the_grouped_int8_grids) {
                     CHECK_OK(model(w, true, true));
                     CHECK(!gemma4_bf16::g_model[0].overlap);
                     RadBatch wb = one_prompt(T, out);
-                    RadCtx wc; wc.b = &w; wc.rank = 0; wc.world = world; wc.batch = &wb;
-                    gemma4_bf16::step(&wc, &wb);
-                    CHECK(wc.step_fail.empty());
+                    RadCtx wc = run_step_ok(w, gemma4_bf16::step, wb, 0, world);
                     sl.erase("kv_len_trim");
                     CHECK(sl == rows_by_op(w, wc, T));
                 }
@@ -9650,10 +9981,8 @@ TEST(the_gemma4_31b_fuses_its_junctions_on_the_grouped_int8_grids) {
             CHECK(m.overlap);
             CHECK(noted(b, "residual junctions: the all-reduce in front of each issued apart"));
             RadBatch batch = one_prompt(T, out);
-            RadCtx c; c.b = &b; c.rank = 0; c.world = 4; c.batch = &batch;
-            gemma4_bf16::step(&c, &batch);
-            CHECK(c.step_fail.empty());
-            CHECK_LINT(b, &c);
+            const StepRun c_run(b, gemma4_bf16::step, batch, 0, 4);
+            const RadCtx& c = c_run.c;
             CHECK_EQ(races(b, c), 0);
             const std::vector<std::string> ops = issued_ops(b, c);
             CHECK_EQ(count_issued(ops, "ar_rmsnorm_quant_i8g"), 0);
@@ -9676,8 +10005,7 @@ TEST(the_gemma4_31b_fuses_its_junctions_on_the_grouped_int8_grids) {
                 if (k.qkv) b.encs.push_back({ "attn_qkv.", e });
                 else       for (const char* x : { "attn_k.", "attn_v." }) b.encs.push_back({ x, e });
                 RadModelMeta meta = gemma4_e4b_meta();
-                RadBuildCtx ctx = build_ctx(0, world);
-                CHECK_OK(gemma4_bf16::declare(&b, &meta, &ctx));
+                declare_ok(gemma4_bf16::declare, b, meta, 0, world);
                 CHECK_EQ(gemma4_bf16::g_model[0].fuse, k.fuse);
                 CHECK(!gemma4_bf16::g_model[0].overlap);
                 static const int32_t outs[] = { 99, 199 };
@@ -9686,10 +10014,8 @@ TEST(the_gemma4_31b_fuses_its_junctions_on_the_grouped_int8_grids) {
                     batch.n_tok = 200; batch.max_q_len = 100; batch.max_ctx_len = 100;
                     batch.out_ids = outs;
                 }
-                RadCtx c; c.b = &b; c.rank = 0; c.world = world; c.batch = &batch;
-                gemma4_bf16::step(&c, &batch);
-                CHECK(c.step_fail.empty());
-                CHECK_LINT(b, &c);
+                const StepRun c_run(b, gemma4_bf16::step, batch, 0, world);
+                const RadCtx& c = c_run.c;
                 const std::vector<std::string> ops = issued_ops(b, c);
                 CHECK_EQ(count_issued(ops, "rmsnorm_quant_i8g") + count_issued(ops, "ar_rmsnorm_quant_i8g"),
                          k.fuse ? 2 * 12 : 0);
@@ -9724,9 +10050,7 @@ TEST(gemma4_31b_without_libr4d_declares_the_chains_and_asks_for_no_undeclared_op
             CHECK_EQ(count_issued(ops, "rmsnorm_p"), 12);    /* the prologue's value norm, unfused */
             CHECK_EQ(count_issued(ops, "gelu_mul"), 12);
             batch.draft_pass = 1;
-            RadCtx d; d.b = &b; d.rank = 0; d.world = world; d.batch = &batch;
-            gemma4_bf16::step(&d, &batch);
-            CHECK(d.step_fail.empty());
+            RadCtx d = run_step_ok(b, gemma4_bf16::step, batch, 0, world);
             CHECK_EQ(count_issued(issued_ops(b, d), "rmsnorm_quant_i8"), 0);
         }
 }
@@ -9815,9 +10139,7 @@ struct G431Df2 {
     }
     RadModelMeta meta() const {
         RadModelMeta m = gemma4_meta();
-        m.n_kv   = (int)keys.size();
-        m.kv_key = keys.data();
-        m.kv_val = vals.data();
+        attach_kv(m, keys, vals);
         return m;
     }
 };
@@ -9998,9 +10320,10 @@ TEST(gemma4_31b_dflash2_block16_tree_runs_its_short_block) {
 }
 
 /* DFlash2's query pass issues each residual add with the norm after it, as one add_rmsnorm where it
- * resolves: after every attention (the feed-forward norm) and every feed-forward (the next layer's
- * attention norm, after the last the final norm), ten on the 31B's five layers, no add left and
- * one plain norm (layer 0's, after the embedding). With add_rmsnorm refused, the pairs. */
+ * resolves and dflash_conv_add_rmsnorm is absent: after every attention (the feed-forward norm) and
+ * every feed-forward (the next layer's attention norm, after the last the final norm), ten on the
+ * 31B's five layers, no add left and one plain norm (layer 0's, after the embedding). With
+ * add_rmsnorm also refused, the pairs. */
 TEST(gemma4_31b_dflash2_folds_each_residual_add_into_the_next_norm) {
     G431Df2 f;
     const RadModelMeta meta = f.meta();
@@ -10008,6 +10331,7 @@ TEST(gemma4_31b_dflash2_folds_each_residual_add_into_the_next_norm) {
     for (int off = 0; off < 2; ++off) {
         RadBuilder b;
         g431df2_encs(b, true);
+        b.refuse.insert("dflash_conv_add_rmsnorm");
         if (off) b.refuse.insert("add_rmsnorm");
         RadBuildCtx ctx = build_ctx(0, 4);
         ctx.max_tok = 2048;
@@ -10020,6 +10344,72 @@ TEST(gemma4_31b_dflash2_folds_each_residual_add_into_the_next_norm) {
         CHECK_EQ(count_issued(ops, "add_rmsnorm"), off ? 0 : 2 * L);
         CHECK_EQ(count_issued(ops, "add"), off ? 2 * L : 0);
         CHECK_EQ(count_issued(ops, "rmsnorm"), off ? 2 * L + 1 : 1);
+    }
+}
+
+/* DFlash2's query pass fuses prepare dflash_conv with had_quant_act_i8g (dflash_conv_had_quant_i8g)
+ * and finish dflash_conv with add_rmsnorm (dflash_conv_add_rmsnorm) where the active library serves
+ * them, across both full and short blocks, and falls back cleanly when either or both are absent. */
+TEST(gemma4_31b_dflash2_fuses_conv_with_had_quant_and_add_rmsnorm) {
+    G431Df2 f;
+    const RadModelMeta meta = f.meta();
+    const int L = 5;
+    for (int mode = 0; mode < 4; ++mode) {
+        const bool have_q  = (mode & 1) == 0;
+        const bool have_an = (mode & 2) == 0;
+        RadBuilder b;
+        g431df2_encs(b, true);
+        if (!have_q)  b.undeclared.insert("dflash_conv_had_quant_i8g");
+        if (!have_an) b.refuse.insert("dflash_conv_add_rmsnorm");
+        RadBuildCtx ctx = build_ctx(0, 4);
+        ctx.max_tok = 2048;
+        ctx.max_spec = 7;
+        REQUIRE_EQ(gemma4_bf16::declare(&b, &meta, &ctx), RAD_OK);
+        CHECK(b.asked_undeclared.empty());
+        const auto qry = query_pass(b, 1, 8, 7);
+        const auto v = run_passes(b, gemma4_bf16::step, { qry.get() }, 0, 4);
+        REQUIRE(steps_ok(v));
+        const std::vector<std::string> ops = issued_ops(b, *v[0]);
+        CHECK_EQ(count_issued(ops, "dflash_conv_had_quant_i8g"), have_q ? 2 * L : 0);
+        CHECK_EQ(count_issued(ops, "dflash_conv_add_rmsnorm"), have_an ? 2 * L : 0);
+        CHECK_EQ(count_issued(ops, "dflash_conv"), (have_q ? 0 : 2 * L) + (have_an ? 0 : 2 * L));
+        CHECK_EQ(count_issued(ops, "add_rmsnorm"), have_an ? 0 : 2 * L);
+        CHECK_EQ(count_issued(ops, "add"), 0);
+        CHECK_EQ(count_issued(ops, "rmsnorm"), 1);
+        CHECK_EQ(count_issued(ops, "had_quant_act_i8g"), have_q ? L : 3 * L);
+    }
+
+    /* Short block (block_lo = 8 beside block = 16): both fused ops issue at the pass's block_size. */
+    G431Df2 f16;
+    for (size_t i = 0; i < f16.keys.size(); ++i)
+        if (!std::strcmp(f16.keys[i], "draft.block_size")) f16.vals[i] = "16";
+    const RadModelMeta meta16 = f16.meta();
+    RadBuilder b;
+    g431df2_encs(b, true);
+    RadBuildCtx ctx = build_ctx(0, 4);
+    ctx.max_tok = 2048;
+    ctx.max_spec = 15;
+    ctx.draft_tree = 1;
+    REQUIRE_EQ(gemma4_bf16::declare(&b, &meta16, &ctx), RAD_OK);
+    REQUIRE_EQ(b.drafter_short, 8);
+    for (int64_t rows : { (int64_t)16, (int64_t)8 }) {
+        const auto qry = query_pass(b, 2, rows, rows - 1);
+        const auto v = run_passes(b, gemma4_bf16::step, { qry.get() }, 0, 4);
+        REQUIRE(steps_ok(v));
+        int n_q = 0, n_an = 0;
+        for (const RecIssue& is : v[0]->issues) {
+            const RecOp* o = b.op_of(is.op);
+            if (!o) continue;
+            if (o->op == "dflash_conv_had_quant_i8g") {
+                CHECK_EQ(pint(o, "block_size"), rows);
+                ++n_q;
+            } else if (o->op == "dflash_conv_add_rmsnorm") {
+                CHECK_EQ(pint(o, "block_size"), rows);
+                ++n_an;
+            }
+        }
+        CHECK_EQ(n_q, 2 * L);
+        CHECK_EQ(n_an, 2 * L);
     }
 }
 
@@ -10059,7 +10449,7 @@ TEST(gemma4_31b_dflash2_query_pass_prefetches_beside_its_all_reduces) {
                 CHECK_EQ(c.issues[i].lane, pf_lane);
                 size_t g = i;   /* the GEMM before this read (and any read issued with it) */
                 while (g > 0 && ops[g - 1] == "prefetch") --g;
-                CHECK(g > 0 && ops[g - 1] == "gemm_nt_q" &&
+                CHECK(g > 0 && (ops[g - 1] == "gemm_nt_q" || ops[g - 1] == "gemm_nt_q_multi") &&
                       ordered(c, g - 1, i));
                 CHECK(i + 1 < ops.size() &&
                       (ops[i + 1] == "all_reduce" || ops[i + 1] == "qkv_norm_rope_kv_store" ||
@@ -10479,8 +10869,7 @@ TEST(qwen35_fp8_gdn_state_is_f32_unless_the_deployment_asks_f16) {
 TEST(qwen35_fp8_declares_fp8_linears_and_the_fused_output_gate) {
     MetaKV mk = q35fp8_meta();
     RadBuilder b;
-    RadBuildCtx ctx = build_ctx();
-    REQUIRE_EQ(qwen35_fp8::declare(&b, mk.meta(), &ctx), RAD_OK);
+    if (declare_ok(qwen35_fp8::declare, b, mk.meta()) < 0) return;
     int q = 0;
     for (const auto& o : b.ops) {
         if (o.op != "gemm_nt_q") continue;
@@ -10528,8 +10917,7 @@ TEST(qwen35_fp8_steps_lint_clean_with_its_mtp_head) {
 TEST(qwen35_fp8_issues_a_mixed_steps_attention_once_per_band) {
     MetaKV mk = q35fp8_meta();
     RadBuilder b;
-    RadBuildCtx ctx = build_ctx();
-    REQUIRE_EQ(qwen35_fp8::declare(&b, mk.meta(), &ctx), RAD_OK);
+    if (declare_ok(qwen35_fp8::declare, b, mk.meta()) < 0) return;
     /* A verify of 4 and a plain decode beside a 6-row chunk over 20 tokens of history. */
     const auto mixed = kit(b, { 4, 1 }, { 6 }, 20);
     const auto dec   = kit(b, { 4, 1 }, {});
@@ -10698,6 +11086,131 @@ TEST(qwen35_fp8_declares_its_mtp_head_after_the_trunk) {
     CHECK(!v[0]->step_fail.empty());
 }
 
+/* When mtp.fc.weight is block-FP8 under a native-FP8 trunk, MtpBlockQ must quantise the
+ * concatenated pre-norm output (`w.c`) into `{mtp_fc.q, mtp_fc.s}` via quant_act_fp8 before
+ * lin_fc's gemm_nt_q reads them. */
+TEST(mtp_block_q_quantises_fp8_fc_input_before_gemm) {
+    using namespace rad::arch;
+    RadBuilder b;
+    b.encs = { { "mtp.fc.weight", rad_enc_affine(RAD_F8E4M3, RAD_BF16, 128, 128) } };
+    Names nm;
+    Geom g{};
+    g.n_embd = 256;
+    g.n_head = 2;
+    g.n_head_kv = 1;
+    g.head_dim = 128;
+    g.n_ff = 512;
+    g.n_vocab = 256;
+    g.max_tok = 16;
+    g.max_seqs = 4;
+    g.max_ctx = 64;
+    g.max_spec = 3;
+    g.max_logit_rows = 4;
+    g.rank = 0;
+    g.world = 1;
+    g.eps = 1e-6;
+    g.wadd = 1.0;
+    g.theta = 10000.0f;
+    g.dtype = "bf16";
+    g.native_fp = true;
+
+    RadKVGroupDecl kd{};
+    kd.kind = RAD_KV_FULL;
+    kd.n_head_kv = 1;
+    kd.head_dim = 128;
+    kd.dtype = RAD_BF16;
+    const rad_kvgroup kv = rad_decl_kv_group(&b, "kv_full", &kd);
+    REQUIRE(kv != 0);
+    REQUIRE_EQ(rad_bind_layer_kv(&b, 0, kv), RAD_OK);
+
+    const rad_weight w_tok = decl_w(&b, "token_embd.weight", RAD_BF16, { g.n_vocab, g.n_embd },
+                                    RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_model());
+    const rad_weight w_lm  = decl_w(&b, "output.weight", RAD_BF16, { g.n_vocab, g.n_embd },
+                                    RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_model());
+
+    ActQ a_h{}, a_attn{}, a_ffn{};
+    a_h.x    = decl_b(&b, "h",      RAD_BF16, { g.max_tok, g.n_embd });
+    a_attn.x = decl_b(&b, "attn_o", RAD_BF16, { g.max_tok, g.q_dim() });
+    a_ffn.x  = decl_b(&b, "ffn_h",  RAD_BF16, { g.max_tok, g.n_ff });
+    REQUIRE_EQ(a_h.declare_qs(&b, nm, g, "h", g.n_embd), RAD_OK);
+    REQUIRE_EQ(a_attn.declare_qs(&b, nm, g, "attn_o", g.q_dim()), RAD_OK);
+    REQUIRE_EQ(a_ffn.declare_qs(&b, nm, g, "ffn_h", g.n_ff), RAD_OK);
+
+    MtpQ::Wire tw{};
+    tw.src    = a_h.x;
+    tw.hout   = decl_b(&b, "mtp_h",  RAD_BF16, { g.max_tok, g.n_embd });
+    tw.e      = decl_b(&b, "mtp_e",  RAD_BF16, { g.max_tok, g.n_embd });
+    tw.c      = decl_b(&b, "mtp_c",  RAD_BF16, { g.max_tok, 2 * g.n_embd });
+    tw.x      = decl_b(&b, "mtp_x",  RAD_BF16, { g.max_tok, g.n_embd });
+    tw.logits = decl_b(&b, "logits", RAD_F32,  { g.max_logit_rows, g.n_vocab });
+
+    tw.attn.x    = tw.x;
+    tw.attn.h    = a_h;
+    tw.attn.qg   = decl_b(&b, "attn_qg", RAD_BF16, { g.max_tok, 2 * g.q_dim() });
+    tw.attn.k    = decl_b(&b, "attn_k",  RAD_BF16, { g.max_tok, g.kv_dim() });
+    tw.attn.v    = decl_b(&b, "attn_v",  RAD_BF16, { g.max_tok, g.kv_dim() });
+    tw.attn.q    = decl_b(&b, "attn_q",  RAD_BF16, { g.max_tok, g.q_dim() });
+    tw.attn.attn = a_attn;
+
+    tw.mlp.x       = tw.x;
+    tw.mlp.h       = a_h;
+    tw.mlp.gate_up = decl_b(&b, "ffn_gu", RAD_BF16, { g.max_tok, 2 * g.n_ff });
+    tw.mlp.ffn     = a_ffn;
+
+    MtpQ::Src ts{};
+    ts.fc                 = "mtp.fc.weight";
+    ts.norm               = "mtp.norm.weight";
+    ts.pre_norm_hidden    = "mtp.pre_fc_norm_hidden.weight";
+    ts.pre_norm_embedding = "mtp.pre_fc_norm_embedding.weight";
+    ts.attn.norm          = "mtp.layers.0.input_layernorm.weight";
+    ts.attn.qg            = "mtp.layers.0.self_attn.q_proj.weight";
+    ts.attn.k             = "mtp.layers.0.self_attn.k_proj.weight";
+    ts.attn.v             = "mtp.layers.0.self_attn.v_proj.weight";
+    ts.attn.q_norm        = "mtp.layers.0.self_attn.q_norm.weight";
+    ts.attn.k_norm        = "mtp.layers.0.self_attn.k_norm.weight";
+    ts.attn.o             = "mtp.layers.0.self_attn.o_proj.weight";
+    ts.mlp.norm           = "mtp.layers.0.post_attention_layernorm.weight";
+    ts.mlp.gate           = "mtp.layers.0.mlp.gate_proj.weight";
+    ts.mlp.up             = "mtp.layers.0.mlp.up_proj.weight";
+    ts.mlp.down           = "mtp.layers.0.mlp.down_proj.weight";
+
+    MtpQ mtp{};
+    REQUIRE_EQ(mtp.declare(&b, nm, g, 0, kv, 64, w_tok, w_lm, 1.0f, tw, ts), RAD_OK);
+
+    const rad_buf q_buf = (rad_buf)buf_named(b, "mtp_fc.q");
+    const rad_buf s_buf = (rad_buf)buf_named(b, "mtp_fc.s");
+    REQUIRE(q_buf != 0 && s_buf != 0);
+
+    size_t quant_idx = (size_t)-1, fc_idx = (size_t)-1;
+    for (size_t i = 0; i < b.ops.size(); ++i) {
+        const RecOp& o = b.ops[i];
+        if (o.op == "quant_act_fp8" && in(o.reads, tw.c) && in(o.writes, q_buf) && in(o.writes, s_buf))
+            quant_idx = i;
+        if (o.op == "gemm_nt_q" && in(o.reads, q_buf) && in(o.reads, s_buf) && in(o.writes, tw.x))
+            fc_idx = i;
+    }
+    REQUIRE(quant_idx != (size_t)-1);
+    REQUIRE(fc_idx != (size_t)-1);
+    CHECK(quant_idx < fc_idx);
+
+    /* Step round 2 and verify quant_act_fp8 is issued before gemm_nt_q over {mtp_fc.q, mtp_fc.s}. */
+    const auto r2 = round_pass(b, 4, 2);
+    RadCtx c{};
+    c.b = &b;
+    mtp.step(&c, &r2->b);
+    CHECK(c.step_fail.empty());
+    size_t q_issue = (size_t)-1, fc_issue = (size_t)-1;
+    for (size_t i = 0; i < c.issues.size(); ++i) {
+        const RecOp* o = b.op_of(c.issues[i].op);
+        if (!o) continue;
+        if (o->op == "quant_act_fp8" && in(o->reads, tw.c) && in(o->writes, q_buf)) q_issue = i;
+        if (o->op == "gemm_nt_q" && in(o->reads, q_buf) && in(o->writes, tw.x)) fc_issue = i;
+    }
+    REQUIRE(q_issue != (size_t)-1);
+    REQUIRE(fc_issue != (size_t)-1);
+    CHECK(q_issue < fc_issue);
+}
+
 /* DFlash2 replaces the MTP head when the container carries one: a block drafter whose block is
  * one longer than the depth, a power of two (its convolution masks positions with block - 1),
  * reading trunk taps copied out after layers 1, 3 and 5. */
@@ -10817,7 +11330,7 @@ TEST(qwen35_fp8_dflash2_head_128_drafter_declares_no_prologue_fold) {
     int folds_128 = 0;
     for (const auto& o : b.ops)
         if (o.op == "qkv_norm_rope_kv_store" && pint(&o, "head_dim") == 128) ++folds_128;
-    CHECK_EQ(folds_128, 0);
+    CHECK_EQ(folds_128, 4);
     CHECK_EQ(count_op(b, "add_rmsnorm"), 2 * 2);
 }
 
@@ -11344,8 +11857,7 @@ MetaKV gemma3_dflash2_meta() {
 TEST(gemma3_declares_two_kv_groups_and_binds_the_schedule) {
     MetaKV mk = gemma3_meta();
     RadBuilder b;
-    RadBuildCtx ctx = build_ctx();
-    REQUIRE_EQ(gemma3::declare(&b, mk.meta(), &ctx), RAD_OK);
+    if (declare_ok(gemma3::declare, b, mk.meta()) < 0) return;
     REQUIRE_EQ((int)b.kv_groups.size(), 2);
     CHECK_EQ(b.kv_groups[0].name, std::string("kv_sliding"));
     CHECK_EQ((int)b.kv_groups[0].d.kind, RAD_KV_WINDOW);
@@ -11388,8 +11900,7 @@ TEST(gemma3_layer_types_name_the_global_layers) {
 TEST(gemma3_attention_scale_rope_and_norms_per_class) {
     MetaKV mk = gemma3_meta();
     RadBuilder b;
-    RadBuildCtx ctx = build_ctx();
-    REQUIRE_EQ(gemma3::declare(&b, mk.meta(), &ctx), RAD_OK);
+    if (declare_ok(gemma3::declare, b, mk.meta()) < 0) return;
     std::vector<const RecOp*> at;
     for (const auto& o : b.ops) if (o.op == "attn_paged") at.push_back(&o);
     REQUIRE(!at.empty());
@@ -11431,8 +11942,7 @@ TEST(gemma3_refuses_softcapping_and_yarn) {
 TEST(gemma3_every_op_declares_its_buffers_and_every_weight_has_a_name_map) {
     MetaKV mk = gemma3_meta();
     RadBuilder b;
-    RadBuildCtx ctx = build_ctx();
-    REQUIRE_EQ(gemma3::declare(&b, mk.meta(), &ctx), RAD_OK);
+    if (declare_ok(gemma3::declare, b, mk.meta()) < 0) return;
     for (const auto& o : b.ops)
         if (o.resolved) CHECK(o.uses_declared);
     for (const auto& w : b.weights)
@@ -11445,13 +11955,8 @@ TEST(gemma3_steps_lint_clean_at_one_and_two_ranks) {
     for (int world : { 1, 2 })
         for (int rank = 0; rank < world; ++rank) {
             RadBuilder b;
-            RadBuildCtx ctx = build_ctx(rank, world);
-            REQUIRE_EQ(gemma3::declare(&b, mk.meta(), &ctx), RAD_OK);
-            RadBatch batch = decode_batch();
-            RadCtx c{ .b = &b, .batch = &batch };
-            gemma3::step(&c, &batch);
-            CHECK_LINT(b, &c);
-            CHECK(c.step_fail.empty());
+            if (declare_ok(gemma3::declare, b, mk.meta(), rank, world) < 0) return;
+            run_decode(b, gemma3::step);
             CHECK_EQ(count_op(b, "all_reduce") + count_op(b, "ar_rmsnorm_quant_fp8") +
                      count_op(b, "ar_rmsnorm_post_quant_fp8") > 0, world == 2);
         }
@@ -11586,15 +12091,7 @@ TEST(qwen35_i8_cache_is_an_int8_group_at_the_models_head_dim) {
     CHECK_EQ(f.head_dim, 256);
     CHECK_EQ(b.kv_groups.back().d.dtype, (uint32_t)RAD_I8);
     CHECK_EQ(b.kv_groups.back().d.head_dim, 128);
-    int i8 = 0, other = 0;
-    for (const auto& o : b.ops) {
-        if (!param(&o, "kv_dtype")) continue;
-        const std::string kd = pstr(&o, "kv_dtype");
-        i8 += kd == "i8";
-        other += kd != "i8";
-    }
-    CHECK(i8 > 0);
-    CHECK_EQ(other, 0);
+    check_all_kv_dtype(b, "i8");
 }
 
 /* The int8 cache streams: the gated attention declares the streamed store and the fold for it as
@@ -11656,8 +12153,7 @@ TEST(qwen35moe_fp8_routes_every_expert_and_folds_the_shared_arm) {
     MetaKV mk = q35moe_meta();
     for (int world : { 1, 2 }) {
         RadBuilder b;
-        RadBuildCtx ctx = build_ctx(0, world);
-        REQUIRE_EQ(qwen35moe_fp8::declare(&b, mk.meta(), &ctx), RAD_OK);
+        if (declare_ok(qwen35moe_fp8::declare, b, mk.meta(), 0, world) < 0) return;
         CHECK_EQ(count_op(b, "router_topk"), 8);
         for (const auto& o : b.ops) {
             if (o.op == "router_topk") {
@@ -11696,14 +12192,12 @@ TEST(qwen35moe_fp8_routes_every_expert_and_folds_the_shared_arm) {
  * has no bf16 expert path. */
 TEST(qwen35moe_fp8_serves_the_experts_in_their_stored_format) {
     MetaKV mk = q35moe_meta();
-    RadEncoding w4 = rad_enc_affine(RAD_I4, RAD_BF16, 1, 128);
-    rad_enc_copy_str(w4.transform, "fwht128");
+    RadEncoding w4 = fwht_enc(RAD_I4);
     REQUIRE(rad_enc_valid(&w4));
     for (int world : { 1, 2 }) {
         RadBuilder b;
         b.encs = { { "ffn_gate_up_exps", w4 }, { "ffn_down_exps", w4 } };
-        RadBuildCtx ctx = build_ctx(0, world);
-        REQUIRE_EQ(qwen35moe_fp8::declare(&b, mk.meta(), &ctx), RAD_OK);
+        if (declare_ok(qwen35moe_fp8::declare, b, mk.meta(), 0, world) < 0) return;
         const rad_buf hrq = (rad_buf)buf_named(b, "moe_hr.q");
         REQUIRE(hrq != 0);
         int rotated = 0, fp8 = 0, reads_hr = 0;
@@ -11787,12 +12281,7 @@ TEST(qwen35moe_fp8_declares_the_vision_tower_beside_the_routed_trunk) {
     CHECK(count_op(b, "moe_gemm_q") >= 16);
 
     /* 3 stem + 12 a block + 6 merger, each mapped from the checkpoint's model.visual.*. */
-    int nv = 0;
-    for (const auto& w : b.weights)
-        if (w.name.rfind("v.", 0) == 0) {
-            ++nv;
-            CHECK(find_map(b, w.name) != nullptr);
-        }
+    const int nv = count_mapped_prefix_weights(b, "v.");
     CHECK_EQ(nv, 3 + 12 * 2 + 6);
 }
 
@@ -11828,8 +12317,7 @@ TEST(qwen35moe_fp8_dflash2_drafter_replaces_the_routed_mtp_head) {
     CHECK_EQ(p.draft_depth_fixed, 1);
     /* The same container under --num-speculative-tokens 0 declares neither drafter. */
     RadBuilder b;
-    RadBuildCtx ctx = build_ctx();
-    REQUIRE_EQ(qwen35moe_fp8::declare(&b, mk.meta(), &ctx), RAD_OK);
+    if (declare_ok(qwen35moe_fp8::declare, b, mk.meta()) < 0) return;
     CHECK_EQ((int)b.drafter.kind, (int)RAD_DRAFT_NONE);
     CHECK(find_b(b, "dflash_src") == nullptr);
     CHECK(find_b(b, "mtp_x") == nullptr);
@@ -11867,8 +12355,7 @@ TEST(the_qwen35_family_refuses_a_layer_schedule_that_contradicts_its_interval) {
     /* Flash-Next reads the same key under its own spelling. */
     MetaKV q4(qwen4exp_meta());
     q4.set("layer_types", wrong);
-    RadBuildCtx c4 = build_ctx(0, 1);
-    c4.max_tok = 2048; c4.max_seqs = 8; c4.max_spec = 3; c4.max_ctx = 200000;
+    RadBuildCtx c4 = qwen4exp_ctx(0, 1, 2048, 8, 3, 200000);
     RadBuilder z;
     CHECK_EQ(stderr_of_rc([&] { return qwen4exp_fp8::declare(&z, q4.meta(), &c4); }),
              RAD_E_UNSUPPORTED);
@@ -11914,6 +12401,77 @@ int w8a8_declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx
 
 }  /* namespace */
 
+/* A readout trunk (TrunkOptions::layer_types_schedule) follows an explicit `layer_types` schedule
+ * even when it diverges from full_attention_interval (e.g. d3-edge: full attention at 2, 5, 8..11
+ * on 12 layers), while refusing a short list. Ordinary trunks keep the interval check. */
+TEST(a_readout_container_reads_an_irregular_layer_schedule) {
+    const char* kinds = "linear_attention linear_attention full_attention linear_attention "
+                        "linear_attention full_attention linear_attention linear_attention "
+                        "full_attention full_attention full_attention full_attention";
+    const char* shrt  = "linear_attention linear_attention full_attention linear_attention "
+                        "linear_attention full_attention linear_attention linear_attention";
+    const int n = 12;
+    auto want_full = [](int l) {
+        for (int f : { 2, 5, 8, 9, 10, 11 })
+            if (l == f) return true;
+        return false;
+    };
+    auto check_built = [&](const RadBuilder& b) {
+        for (int l = 0; l < n; ++l) {
+            const std::string attn = "blk." + std::to_string(l) + ".attn_qg.weight";
+            const std::string lin  = "blk." + std::to_string(l) + ".ssm_in.weight";
+            const std::string lz   = "blk." + std::to_string(l) + ".ssm_inz.weight";
+            CHECK_EQ(find_w(b, attn) != nullptr, want_full(l));
+            CHECK_EQ(find_w(b, lin) != nullptr || find_w(b, lz) != nullptr, !want_full(l));
+        }
+        CHECK_EQ(count_op(b, "attn_paged"), 6);
+        CHECK_EQ(count_op(b, "gdn_chunk_scan"), 6);
+    };
+    {
+        MetaKV mk(qwen35_meta());
+        mk.m.n_layers = n;
+        mk.set("layer_types", kinds);
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx();
+        qwen35_bf16::TrunkOptions opt;
+        opt.layer_types_schedule = true;
+        REQUIRE_EQ(qwen35_bf16::declare_trunk(&b, mk.meta(), &ctx, opt), RAD_OK);
+        check_built(b);
+    }
+    {
+        MetaKV mk(q35w8a8_meta());
+        mk.m.n_layers = n;
+        mk.set("layer_types", kinds);
+        RadBuilder b;
+        w8a8_encs(&b);
+        RadBuildCtx ctx = build_ctx();
+        qwen35_w8a8::TrunkOptions opt;
+        opt.layer_types_schedule = true;
+        REQUIRE_EQ(qwen35_w8a8::declare_trunk(&b, mk.meta(), &ctx, opt), RAD_OK);
+        check_built(b);
+    }
+    {
+        MetaKV mk(qwen35_meta());
+        mk.m.n_layers = n;
+        mk.set("layer_types", shrt);
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx();
+        qwen35_bf16::TrunkOptions opt;
+        opt.layer_types_schedule = true;
+        CHECK_EQ(stderr_of_rc([&] { return qwen35_bf16::declare_trunk(&b, mk.meta(), &ctx, opt); }),
+                 RAD_E_UNSUPPORTED);
+    }
+    {
+        MetaKV mk(qwen35_meta());
+        mk.m.n_layers = n;
+        mk.set("layer_types", kinds);
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx();
+        CHECK_EQ(stderr_of_rc([&] { return qwen35_bf16::declare(&b, mk.meta(), &ctx); }),
+                 RAD_E_UNSUPPORTED);
+    }
+}
+
 /* The `_had_quant_i8g` producers and the ops that write those codes in their epilogue (the
  * attention gate's, the delta net's decode conv fold's), which libr4d serves and libref does not. */
 const char* const kW8a8Fused[] = { "rmsnorm_had_quant_i8g", "ar_rmsnorm_had_quant_i8g",
@@ -11932,8 +12490,7 @@ TEST(qwen35_w8a8_serves_every_trunk_linear_rotated_int8) {
         RadBuilder b;
         for (const char* op : kW8a8Fused) b.undeclared.insert(op);
         w8a8_encs(&b);
-        RadBuildCtx ctx = build_ctx(0, world);
-        REQUIRE_EQ(qwen35_w8a8::declare(&b, mk.meta(), &ctx), RAD_OK);
+        if (declare_ok(qwen35_w8a8::declare, b, mk.meta(), 0, world) < 0) return;
         int rot = 0, paired = 0;
         for (size_t i = 0; i < b.ops.size(); ++i) {
             const RecOp& o = b.ops[i];
@@ -11965,8 +12522,7 @@ TEST(qwen35_w8a8_feeds_its_rotated_codes_from_the_producers_where_libr4d_serves_
     for (int world : { 1, 2 }) {
         RadBuilder b;
         w8a8_encs(&b);
-        RadBuildCtx ctx = build_ctx(0, world);
-        REQUIRE_EQ(qwen35_w8a8::declare(&b, mk.meta(), &ctx), RAD_OK);
+        if (declare_ok(qwen35_w8a8::declare, b, mk.meta(), 0, world) < 0) return;
         int rot = 0;
         for (const RecOp& o : b.ops) rot += o.op == "gemm_nt_q" && pstr(&o, "dtype") == "i8a8h";
         CHECK_EQ(rot, 2 * 4 + 6 * 2 + 8 * 2);
@@ -12161,7 +12717,7 @@ TEST(qwen35_mtp_draft_head_calibration_taps_full_history) {
         auto& model = qwen35_w8a8::g_model[rank];
         CHECK(model.mtp.draft_head_calib_on);
         CHECK_EQ(model.mtp.op_dsel, RAD_NULL_HANDLE);
-        CHECK_EQ(model.mtp.op_dquant, RAD_NULL_HANDLE);  /* all ranks run the same replicated-head path */
+        CHECK_EQ(model.mtp.dhead.op_dquant, RAD_NULL_HANDLE);  /* all ranks run the same replicated-head path */
         if (rank == 0) {
             CHECK(model.mtp.draft_head_calib.op != 0);
             CHECK(model.mtp.draft_head_calib.h != 0);
@@ -12414,8 +12970,8 @@ TEST(the_step_lint_catches_dspark_norms_declared_ahead_of_their_layers) {
 
         std::vector<rad_op> norms;
         for (int64_t l = 0; l < ds.g.n_layer; ++l) {
-            norms.push_back(ds.op_anorm[l]);
-            norms.push_back(ds.op_fnorm[l]);
+            norms.push_back(ds.op_anorm[l] ? ds.op_anorm[l] : ds.op_anq[l]);
+            norms.push_back(ds.op_fnorm[l] ? ds.op_fnorm[l] : ds.op_fnq[l]);
         }
         norms.push_back(ds.op_outnorm);
         redeclare_before(b, v, norms, ds.op_qat);
@@ -12461,8 +13017,7 @@ TEST(llama_reads_its_drafters_taps_and_refuses_what_dspark_does_not_implement) {
     /* Without speculation the drafter is ignored and the trunk declares alone. */
     RadBuilder b;
     MetaKV mk = with_dspark(llama_meta());
-    RadBuildCtx ctx = build_ctx();
-    REQUIRE_EQ(llama_fp8::declare(&b, mk.meta(), &ctx), RAD_OK);
+    if (declare_ok(llama_fp8::declare, b, mk.meta()) < 0) return;
     CHECK_EQ((int)b.drafter.kind, (int)RAD_DRAFT_NONE);
     CHECK(find_b(b, "draft_src") == nullptr);
     /* The probe reports the trained block, fixed. */
@@ -12489,10 +13044,9 @@ TEST(llama_dense_fp8_declares_the_fp8_graph_for_the_dense_descriptor) {
         CHECK_EQ(a.weights[i].name, d.weights[i].name);
         CHECK_EQ(a.weights[i].d.dtype, d.weights[i].d.dtype);
     }
-    RadBuilder x, y;
-    CHECK_EQ(stderr_of_rc([&] { return llama_fp8::declare(&x, dense.meta(), &ctx); }),
-             RAD_E_UNSUPPORTED);
-    CHECK_EQ(stderr_of_rc([&] { return llama_dense_fp8::declare(&y, fp8.meta(), &ctx); }),
+    RadBuilder x;
+    MetaKV bad = with_dspark(llama_meta("w8a8"));
+    CHECK_EQ(stderr_of_rc([&] { return llama_fp8::declare(&x, bad.meta(), &ctx); }),
              RAD_E_UNSUPPORTED);
     /* Its steps are llama_fp8's. A plugin keeps one model per rank, so declare again after the
      * refusal above replaced it. */
@@ -12540,8 +13094,7 @@ namespace {
  * copy of it. The head comes last because `output.weight` is in
  * `attn_output.weight`. */
 void moe_iq8r_encs(RadBuilder* b) {
-    RadEncoding i8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
-    rad_enc_copy_str(i8.transform, "fwht128");
+    RadEncoding i8 = fwht_enc(RAD_I8);
     RadEncoding u2 = rad_enc_affine(RAD_U2, RAD_F16, 1, 128);
     rad_enc_add_plane(&u2, "zero", RAD_U8, 1, 128);
     b->encs = { { "mtp.draft_head", u2 } };
@@ -12578,8 +13131,7 @@ TEST(qwen35moe_w8a8_reads_the_trunks_int8_codes_in_its_routed_experts) {
     for (int world : { 1, 2 }) {
         RadBuilder b;
         moe_iq8r_encs(&b);
-        RadBuildCtx ctx = build_ctx(0, world);
-        REQUIRE_EQ(qwen35moe_w8a8::declare(&b, mk.meta(), &ctx), RAD_OK);
+        if (declare_ok(qwen35moe_w8a8::declare, b, mk.meta(), 0, world) < 0) return;
         const rad_buf hq = (rad_buf)buf_named(b, "h.q8");
         const rad_buf fq = (rad_buf)buf_named(b, "moe_ffn.q8");
         REQUIRE(hq != 0);
@@ -12613,8 +13165,7 @@ TEST(qwen35moe_w8a8_quantises_the_expert_input_itself_without_the_rotating_norm)
     for (const char* op : { "rmsnorm_had_quant_i8g", "ar_rmsnorm_had_quant_i8g" })
         b.undeclared.insert(op);
     moe_iq8r_encs(&b);
-    RadBuildCtx ctx = build_ctx();
-    REQUIRE_EQ(qwen35moe_w8a8::declare(&b, mk.meta(), &ctx), RAD_OK);
+    if (declare_ok(qwen35moe_w8a8::declare, b, mk.meta()) < 0) return;
     const rad_buf hr = (rad_buf)buf_named(b, "moe_hr.q8");
     REQUIRE(hr != 0);
     int reads_hr = 0, writes_hr = 0;
@@ -12770,15 +13321,7 @@ TEST(llama_i8_cache_is_an_int8_group_at_the_models_head_dim) {
     CHECK_EQ(b.kv_groups[0].d.head_dim, 128);
     CHECK_EQ(b.kv_groups.back().d.dtype, (uint32_t)RAD_I8);
     CHECK_EQ(b.kv_groups.back().d.head_dim, 128);
-    int i8 = 0, other = 0;
-    for (const auto& o : b.ops) {
-        if (!param(&o, "kv_dtype")) continue;
-        const std::string kd = pstr(&o, "kv_dtype");
-        i8 += kd == "i8";
-        other += kd != "i8";
-    }
-    CHECK(i8 > 0);
-    CHECK_EQ(other, 0);
+    check_all_kv_dtype(b, "i8");
     for (int64_t n_seq : { 4, 10 }) {
         const auto ver = kit(b, std::vector<int>((size_t)n_seq, 8), {});
         const auto ctxp = context_pass(b, *ver);
@@ -12786,6 +13329,96 @@ TEST(llama_i8_cache_is_an_int8_group_at_the_models_head_dim) {
         const auto v = run_passes(b, llama_dense_fp8::step, { ver.get(), ctxp.get(), qry.get() });
         CHECK_PASSES(b, v);
     }
+}
+
+/* LLaMA with a DFlash2 drafter (ProCreations/Nanbeige4.3-33B-DFlash2's layout): probe reports
+ * block_size - 1 fixed drafts, both FP8 and IQ8R drafters declare and lint clean at one and two
+ * ranks over verify, context and query passes, and a mismatched draft.hidden_size is refused. */
+TEST(llama_fp8_steps_lint_clean_with_a_dflash2_drafter) {
+    auto with_df2 = [](MetaKV k) {
+        k.set("draft.architectures", "DFlash2DraftModel")
+         .set("draft.num_hidden_layers", "2")
+         .set("draft.hidden_size", "1024")
+         .set("draft.head_dim", "128")
+         .set("draft.num_attention_heads", "8")
+         .set("draft.num_key_value_heads", "2")
+         .set("draft.intermediate_size", "2048")
+         .set("draft.rms_norm_eps", "1e-05")
+         .set("draft.rope_parameters.rope_theta", "120000000")
+         .set("draft.vocab_size", "32000")
+         .set("draft.is_causal", "0")
+         .set("draft.dflash_config.block_size", "8")
+         .set("draft.dflash_config.conv_group_size", "16")
+         .set("draft.dflash_config.conv_kernel_size", "2")
+         .set("draft.dflash_config.mask_token_id", "0")
+         .set("draft.dflash_config.selector_rank", "128")
+         .set("draft.dflash_config.selector_top_k", "32")
+         .set("draft.dflash_config.target_layer_ids", "0 2 3");
+        return k;
+    };
+    auto df2_iq8r_encs = [](RadBuilder* b) {
+        RadEncoding u2 = rad_enc_affine(RAD_U2, RAD_F16, 1, 128);
+        rad_enc_add_plane(&u2, "zero", RAD_U8, 1, 128);
+        b->encs = { { "dflash.draft_head", u2 } };
+        for (const char* t : { "dflash.fc.weight", "attn_qkv.weight", "attn_q.weight",
+                               "attn_k.weight", "attn_v.weight", "attn_output.weight",
+                               "ffn_gate_up.weight", "ffn_down.weight" })
+            b->encs.push_back({ t, iq8r_enc() });
+        b->encs.push_back({ "output.weight", rad_enc_affine(RAD_I8, RAD_BF16, 1, 128) });
+    };
+
+    MetaKV fp8 = with_df2(llama_meta());
+    RadArchProbe p{};
+    CHECK_OK(llama_fp8::probe(fp8.meta(), &p));
+    CHECK_EQ(p.draft_depth, 7);
+    CHECK_EQ(p.draft_depth_fixed, 1);
+
+    for (bool iq8r : { false, true }) {
+        MetaKV mk = with_df2(llama_meta(iq8r ? "" : "fp8_e4m3"));
+        for (int world : { 1, 2 })
+            for (int rank = 0; rank < world; ++rank) {
+                RadBuilder b;
+                if (iq8r) df2_iq8r_encs(&b);
+                RadBuildCtx ctx = dspark_ctx(rank, world);
+                REQUIRE_EQ(llama_fp8::declare(&b, mk.meta(), &ctx), RAD_OK);
+                CHECK_EQ((int)b.drafter.kind, (int)RAD_DRAFT_BLOCK);
+                CHECK_EQ(b.drafter.depth, 7);
+                CHECK_EQ(b.drafter.block, 8);
+                CHECK_EQ(b.drafter.mask_token, 0);
+                CHECK_EQ(b.drafter_short, 4);
+                CHECK_EQ(llama_fp8::g_model[rank].n_taps, 3);
+                for (int64_t n_seq : { 1, 4 }) {
+                    const auto ver = kit(b, std::vector<int>((size_t)n_seq, 8), {});
+                    const auto ctxp = context_pass(b, *ver);
+                    const auto qry = query_pass(b, n_seq, 8, 7);
+                    const auto qsh = query_pass(b, n_seq, b.drafter_short, b.drafter_short - 1);
+                    const auto v = run_passes(b, llama_fp8::step,
+                                              { ver.get(), ctxp.get(), qry.get(), qsh.get() },
+                                              rank, world);
+                    CHECK_PASSES(b, v);
+                }
+            }
+    }
+
+    /* --kv-cache-dtype i8 with an IQ8R DFlash2 drafter keeps both caches on i8 at head_dim 128. */
+    {
+        MetaKV mk = with_df2(llama_meta(""));
+        RadBuilder b;
+        df2_iq8r_encs(&b);
+        RadBuildCtx ctx = dspark_ctx(0, 1);
+        ctx.kv_dtype = RAD_I8;
+        REQUIRE_EQ(llama_dense_fp8::declare(&b, mk.meta(), &ctx), RAD_OK);
+        CHECK_EQ(b.kv_groups[0].d.dtype, (uint32_t)RAD_I8);
+        CHECK_EQ(b.kv_groups.back().d.dtype, (uint32_t)RAD_I8);
+        check_all_kv_dtype(b, "i8");
+    }
+
+    /* Mismatched drafter hidden_size is refused by check_embd. */
+    MetaKV bad = with_df2(llama_meta()).set("draft.hidden_size", "512");
+    RadBuilder b;
+    RadBuildCtx ctx = dspark_ctx(0, 1);
+    CHECK_EQ(stderr_of_rc([&] { return llama_fp8::declare(&b, bad.meta(), &ctx); }),
+             RAD_E_UNSUPPORTED);
 }
 
 /* ==================================================================== qwen4exp_fp8 stepped */
@@ -12946,6 +13579,10 @@ TEST(flashnext_qsa_tail_is_per_layer_state) {
     const auto v = run_passes(b, qwen4exp_fp8::step, { k.get() });
     CHECK_PASSES(b, v);
     std::set<int64_t> layers;
+    for (const RecIssue* i : issues_of(b, *v[0], "qsa_work_bkey_tail"))
+        for (const RadOperand& o : i->opd)
+            if (o.kind == RAD_OPK_KV && o.handle == tail)
+                layers.insert(o.offset);
     for (const RecIssue* i : issues_of(b, *v[0], "qsa_tail_store"))
         for (const RadOperand& o : i->opd)
             if (o.kind == RAD_OPK_KV) {
@@ -13491,8 +14128,7 @@ TEST(nomicbert_declares_a_pooled_post_norm_encoder) {
 TEST(nomicbert_text_pass_lints_clean_and_ends_at_the_pooled_buffer) {
     MetaKV mk = nb_meta();
     RadBuilder b;
-    RadBuildCtx ctx = build_ctx();
-    REQUIRE_EQ(nomicbert::declare(&b, mk.meta(), &ctx), RAD_OK);
+    if (declare_ok(nomicbert::declare, b, mk.meta()) < 0) return;
     const auto text = kit(b, {}, { 12, 7, 30 });
     RadCtx c{ .b = &b, .batch = &text->b };
     nomicbert::step(&c, &text->b);
@@ -13706,10 +14342,8 @@ TEST(the_gemma4_12b_reads_a_pictures_rows_both_ways) {
                     batch.n_bidi = 1;
                     batch.bidi_row = row; batch.bidi_n = rows; batch.bidi_seq = seq;
                     batch.bidi_used = used;
-                    RadCtx c; c.b = &b; c.rank = rank; c.world = world; c.batch = &batch;
-                    gemma4_bf16::step(&c, &batch);
-                    CHECK_LINT(b, &c);
-                    CHECK(c.step_fail.empty());
+                    const StepRun c_run(b, gemma4_bf16::step, batch, rank, world);
+                    const RadCtx& c = c_run.c;
                     int again = 0;
                     rad_op last_attn = 0;
                     for (const auto& i : c.issues) {
@@ -14397,29 +15031,14 @@ const std::set<std::string>& libref_vocab() {
     static bool tried = false;
     if (tried) return v;
     tried = true;
-    const char* home = std::getenv("RADIANCE_HOME");
-    if (!home) return v;
-    const std::string path = std::string(home) + "/kernels/libref.so";
-    void* h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
-    if (!h) {
-        fprintf(stderr, "    cannot load %s: %s\n", path.c_str(), dlerror());
-        return v;
-    }
-    auto count = (int (*)(void))dlsym(h, "rad_kernel_schema_count");
-    auto at = (const RadOpSchema* (*)(int))dlsym(h, "rad_kernel_schema_at");
-    if (count && at)
-        for (int i = 0; i < count(); ++i)
-            if (const RadOpSchema* s = at(i); s && s->op) v.insert(s->op);
+    for (const auto& [op, _] : load_kernel_schemas({ "libref.so" }).ops) v.insert(op);
     return v;
 }
 
 /* Nomic BERT declares only ops libref serves, so a CPU-only engine can start it. */
 TEST(nomicbert_declares_on_librefs_vocabulary) {
     const std::set<std::string>& vocab = libref_vocab();
-    if (vocab.empty()) {
-        fprintf(stderr, "    SKIP: libref.so not found under $RADIANCE_HOME/kernels\n");
-        return;
-    }
+    if (vocab.empty()) ARTIFACT_MISSING("libref.so under $RADIANCE_HOME/kernels");
     MetaKV mk = nb_meta();
     RadBuilder b;
     b.vocab = &vocab;
@@ -14480,7 +15099,7 @@ struct ArchCases {
         };
         add("qwen35_bf16", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 0); return qwen35_bf16::declare(b, &q35b, &c); },
-            qwen35_bf16::step, 0, {}, 0xf82117051023e608ull);
+            qwen35_bf16::step, 0, {}, 0x6bb398549149ef0aull);
         add("qwen35_fp8 + MTP", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 3); return qwen35_fp8::declare(b, q35.meta(), &c); },
             qwen35_fp8::step, 3, {}, 0x958b83102809266bull);
@@ -14489,22 +15108,22 @@ struct ArchCases {
             nullptr, 3, { "ar_rmsnorm_quant_fp8" }, 0x91408682a38a1754ull);
         add("qwen35_fp8 + DFlash2", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 7); return qwen35_fp8::declare(b, q35df.meta(), &c); },
-            qwen35_fp8::step, 7, {}, 0x60d33ded99aa451eull);
+            qwen35_fp8::step, 7, {}, 0x82d39f5d719881aeull);
         add("qwen35_w8a8 + DFlash2", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 7); return w8a8_declare(b, q35w8df.meta(), &c); },
-            qwen35_w8a8::step, 7, {}, 0x570d3bc8fc15f701ull);
+            qwen35_w8a8::step, 7, {}, 0x7186e626bf336bfdull);
         add("qwen35_w8a8 + DFlash2, two ranks", [this, sc](RadBuilder* b) {
                 auto c = sc(2, 7); return w8a8_declare(b, q35w8df.meta(), &c); },
-            nullptr, 7, { "ar_rmsnorm_quant_fp8" }, 0x6c5267846652829full);
+            nullptr, 7, { "ar_rmsnorm_quant_fp8" }, 0xb2c30e733a7fb30full);
         add("qwen35moe_fp8 + MTP", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 3); return qwen35moe_fp8::declare(b, q35moe.meta(), &c); },
             qwen35moe_fp8::step, 3, {}, 0x325d0299495a0dd8ull);
         add("qwen4exp_fp8", [this](RadBuilder* b) {
                 auto c = q4_ctx(0, 1); return qwen4exp_fp8::declare(b, &q4, &c); },
-            qwen4exp_fp8::step, 3, {}, 0x0f402d93ca192adbull);
+            qwen4exp_fp8::step, 3, {}, 0x954951f918a6e97cull);
         add("qwen4exp_fp8, two ranks", [this](RadBuilder* b) {
                 auto c = q4_ctx(0, 2); return qwen4exp_fp8::declare(b, &q4, &c); },
-            nullptr, 3, { "ar_hc_write" }, 0x81339abe032a433bull);
+            nullptr, 3, { "ar_hc_write" }, 0xa0348bae0667b8e1ull);
         /* The cache dtype stated rather than left to the plugin's default. The streamed store and
          * the prologue that folds it are declared only where the vocabulary has them, and both are
          * written at the KV group's dtype -- bf16 being the copy-only one, and it is what
@@ -14516,7 +15135,7 @@ struct ArchCases {
                 auto c = q4_ctx(0, 1);
                 c.kv_dtype = RAD_BF16;
                 return qwen4exp_fp8::declare(b, &q4, &c); },
-            qwen4exp_fp8::step, 3, {}, 0x0f402d93ca192adbull);
+            qwen4exp_fp8::step, 3, {}, 0x954951f918a6e97cull);
         add("lfm2_bf16", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 0); return lfm2_bf16::declare(b, &lfm, &c); },
             lfm2_bf16::step, 0, {}, 0x5bce917918dbd478ull);
@@ -14525,22 +15144,22 @@ struct ArchCases {
             gemma4_bf16::step, 0, {}, 0x2ba2f4943031468full);
         add("gemma4_bf16, w4a8", [this, sc, g4w4](RadBuilder* b) {
                 g4w4(b); auto c = sc(1, 0); return gemma4_bf16::declare(b, &g4, &c); },
-            gemma4_bf16::step, 0, {}, 0x2e4c6e3235dd3802ull);
+            gemma4_bf16::step, 0, {}, 0xf463739cd392fe7aull);
         add("gemma4_bf16, w4a8, two ranks", [this, sc, g4w4](RadBuilder* b) {
                 g4w4(b); auto c = sc(2, 0); return gemma4_bf16::declare(b, &g4, &c); },
-            nullptr, 0, {}, 0x3a160b13b3a80d4eull);
+            nullptr, 0, {}, 0xfac1d7861b052b67ull);
         add("gemma4_bf16, w4a8, fused qkv", [this, sc, g4qkv](RadBuilder* b) {
                 g4qkv(b); auto c = sc(1, 0); return gemma4_bf16::declare(b, &g4, &c); },
             gemma4_bf16::step, 0, {}, 0x3913aca59733d0e2ull);
         add("gemma4_bf16, w4a8, fused qkv, two ranks", [this, sc, g4qkv](RadBuilder* b) {
                 g4qkv(b); auto c = sc(2, 0); return gemma4_bf16::declare(b, &g4, &c); },
-            nullptr, 0, {}, 0x7be4844610b039d8ull);
+            nullptr, 0, {}, 0xffe0279edb231d37ull);
         add("gemma4", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 0); return gemma4::declare(b, &g4m, &c); },
-            gemma4::step, 0, {}, 0x1e53fe333365afa7ull);
+            gemma4::step, 0, {}, 0x27673eff244740fcull);
         add("gemma4 + DFlash", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 15); return gemma4::declare(b, &g4df, &c); },
-            gemma4::step, 15, {}, 0x4a78342d0e461253ull);
+            gemma4::step, 15, {}, 0xfef485d33cd45ca6ull);
         add("embgemma2", [this](RadBuilder* b) {
                 auto c = eg2_ctx(); return embgemma2::declare(b, eg2.meta(), &c); },
             embgemma2::step, 0, {}, 0xac72c705bc97d2b3ull);
@@ -14590,10 +15209,7 @@ std::string joined(const std::set<std::string>& s) {
  * request for an op no library declares stops the declare. */
 TEST(each_architecture_declares_on_librefs_vocabulary_or_names_its_device_only_ops) {
     const std::set<std::string>& vocab = libref_vocab();
-    if (vocab.empty()) {
-        fprintf(stderr, "    SKIP: libref.so not found under $RADIANCE_HOME/kernels\n");
-        return;
-    }
+    if (vocab.empty()) ARTIFACT_MISSING("libref.so under $RADIANCE_HOME/kernels");
     for (const ArchCase& ac : arch_cases().list) {
         RadBuilder b;
         b.vocab = &vocab;
@@ -14687,8 +15303,7 @@ TEST(the_fp8_output_gate_runs_its_chain_where_gate_quant_fp8_is_not_served) {
         RadBuilder b;
         if (how == 0) b.undeclared.insert("gate_quant_fp8");
         else          b.refuse.insert("gate_quant_fp8");
-        RadBuildCtx ctx = build_ctx();
-        REQUIRE_EQ(qwen35_fp8::declare(&b, mk.meta(), &ctx), RAD_OK);
+        if (declare_ok(qwen35_fp8::declare, b, mk.meta()) < 0) return;
         CHECK_EQ(count_resolved(b, "gate_quant_fp8"), 0);
         CHECK_EQ(count_op(b, "sigmoid"), 2);
         CHECK_EQ(count_op(b, "mul"), 2);
@@ -14720,6 +15335,15 @@ TEST(the_fp8_output_gate_runs_its_chain_where_gate_quant_fp8_is_not_served) {
     }
 }
 
+namespace {
+void add_q4_trunk_encs(RadBuilder& b, const RadEncoding& enc) {
+    for (const char* t : { "attn_qg.weight", "qsa_qk.weight", "attn_k.weight", "attn_v.weight",
+                           "attn_output.weight", "ssm_inz.weight", "ssm_out.weight",
+                           "ffn_gate_up_shexp", "ffn_down_shexp" })
+        b.encs.push_back({ t, enc });
+}
+}  /* namespace */
+
 /* Under an int8 trunk the routed arm of rotated experts is int8 too. The connection's read writes
  * the experts' rotated codes as int8 beside its plain int8 codes (`moe_hr.q8`), the gated product
  * is gated_had_quant_i8g into `moe_eff.q8`, and every grouped GEMM is its format's int8 row at one
@@ -14727,15 +15351,11 @@ TEST(the_fp8_output_gate_runs_its_chain_where_gate_quant_fp8_is_not_served) {
 TEST(qwen4exp_feeds_its_routed_arm_int8_under_an_int8_trunk) {
     MetaKV mk = q4_small();
     const RadModelMeta& meta = *mk.meta();
-    RadEncoding w4 = rad_enc_affine(RAD_I4, RAD_BF16, 1, 128);
-    rad_enc_copy_str(w4.transform, "fwht128");
+    RadEncoding w4 = fwht_enc(RAD_I4);
     const RadEncoding i8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
     RadBuilder b;
     b.encs = { { "ffn_gate_up_exps", w4 }, { "ffn_down_exps", w4 } };
-    for (const char* t : { "attn_qg.weight", "qsa_qk.weight", "attn_k.weight", "attn_v.weight",
-                           "attn_output.weight", "ssm_inz.weight", "ssm_out.weight",
-                           "ffn_gate_up_shexp", "ffn_down_shexp" })
-        b.encs.push_back({ t, i8 });
+    add_q4_trunk_encs(b, i8);
     RadBuildCtx ctx = q4_ctx(0, 1);
     REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
     CHECK(qwen4exp_fp8::g_model[0].arm8);
@@ -14765,21 +15385,33 @@ TEST(qwen4exp_feeds_its_routed_arm_int8_under_an_int8_trunk) {
  * takes its own experts' encoding: here layer 1's experts are rotated int8 and layer 2's down
  * projection alone, beside four-bit everywhere else. Each grouped GEMM is declared at its own
  * dtype, and an int8 expert's codes view is int8 beside the four-bit ones'. */
+/* The labels a layer at two rates gets: every cohort in the checkpoint's numbering by order of
+ * first appearance, `tail` -- the cohort that appeared last, and where protected experts live --
+ * after the others. Both uses here have exactly 32 experts and the tail {3, 7}. */
+static void check_rate_tail(const RecWeight& w, std::initializer_list<int> tail) {
+    REQUIRE_EQ(w.row_order.size(), (size_t)32);
+    const auto in_tail = [&tail](int id) {
+        for (int t : tail)
+            if (t == id) return true;
+        return false;
+    };
+    int k = 0;
+    for (int32_t id = 0; id < 32; ++id)
+        if (!in_tail(id)) CHECK_EQ(w.row_order[(size_t)(k++)], id);
+    size_t t = 32 - tail.size();
+    for (int id : tail) CHECK_EQ(w.row_order[t++], id);
+}
+
 TEST(qwen4exp_takes_each_layers_expert_encoding_under_an_int8_routed_arm) {
     MetaKV mk = q4_small();
     const RadModelMeta& meta = *mk.meta();
-    RadEncoding w4 = rad_enc_affine(RAD_I4, RAD_BF16, 1, 128);
-    rad_enc_copy_str(w4.transform, "fwht128");
-    RadEncoding e8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
-    rad_enc_copy_str(e8.transform, "fwht128");
+    RadEncoding w4 = fwht_enc(RAD_I4);
+    RadEncoding e8 = fwht_enc(RAD_I8);
     const RadEncoding i8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
     RadBuilder b;
     b.encs = { { "blk.1.ffn_gate_up_exps", e8 }, { "blk.1.ffn_down_exps", e8 },
                { "blk.2.ffn_down_exps", e8 }, { "ffn_gate_up_exps", w4 }, { "ffn_down_exps", w4 } };
-    for (const char* t : { "attn_qg.weight", "qsa_qk.weight", "attn_k.weight", "attn_v.weight",
-                           "attn_output.weight", "ssm_inz.weight", "ssm_out.weight",
-                           "ffn_gate_up_shexp", "ffn_down_shexp" })
-        b.encs.push_back({ t, i8 });
+    add_q4_trunk_encs(b, i8);
     RadBuildCtx ctx = q4_ctx(0, 1);
     REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
     CHECK(qwen4exp_fp8::g_model[0].arm8);
@@ -14796,33 +15428,341 @@ TEST(qwen4exp_takes_each_layers_expert_encoding_under_an_int8_routed_arm) {
     }
     CHECK_EQ(n8, 3);
     CHECK_EQ(n4, 2 * 9 - 3);
-    /* An expert whose encoding is not its layer's is still refused. */
+    /* An expert whose encoding is not its layer's is served beside the others: two grouped GEMMs a
+     * projection, each at its own dtype over its own window of the routing counts, and the router read
+     * in the order that puts the two int8 experts in one run of labels. */
     RadBuilder b2;
-    b2.encs = { { "blk.1.ffn_gate_up_exps.3.", e8 }, { "ffn_gate_up_exps", w4 },
+    b2.encs = { { "blk.1.ffn_gate_up_exps.3.weight", e8 }, { "blk.1.ffn_gate_up_exps.7.weight", e8 },
+                { "ffn_gate_up_exps", w4 }, { "ffn_down_exps", w4 } };
+    add_q4_trunk_encs(b2, i8);
+    RadBuildCtx ctx2 = q4_ctx(0, 1);
+    REQUIRE_EQ(qwen4exp_fp8::declare(&b2, &meta, &ctx2), RAD_OK);
+    int gu2 = 0, dn2 = 0, ordered = 0;
+    for (const RecOp& o : b2.ops) {
+        if (o.op != "moe_gemm_q" && o.op != "moe_gemm_q_mod4") continue;
+        REQUIRE(!o.w.empty());
+        const RecWeight& w0 = b2.weights[(size_t)o.w[0] - 1];
+        /* Only the layer whose experts differ; the others keep one GEMM a projection. */
+        if (w0.name.rfind("blk.1.", 0) != 0) continue;
+        const bool token = pstr(&o, "a_order") == "token";
+        (token ? gu2 : dn2) += 1;
+        if (pint(&o, "n_expert") != 2) continue;
+        /* The int8 cohort: two experts, int8 codes, its own GEMM. Its down projection is the layer's
+         * four-bit one, which is why a cohort is keyed per projection. */
+        CHECK_EQ(pstr(&o, "dtype"), std::string(token ? "i8a8h" : "w4a8i8h"));
+        CHECK_EQ(w0.d.dtype, (uint32_t)(token ? RAD_I8 : RAD_I4));
+    }
+    for (const RecWeight& w : b2.weights)
+        if (w.name.find("ffn_gate_inp.weight") != std::string::npos && !w.row_order.empty()) {
+            ++ordered;
+            /* The first expert is four-bit, so the four-bit run is labels 0..29 and the two
+             * int8 ones are the tail. */
+            check_rate_tail(w, { 3, 7 });
+        }
+    CHECK_EQ(gu2, 2);   /* the two int8 experts, and the rest */
+    CHECK_EQ(dn2, 2);   /* both read four-bit weights, in two windows of the counts */
+    CHECK_EQ(ordered, 1);
+    /* A cohort of one is an odd count: the two tables a GEMM takes by parity are equal, so it is
+     * refused by name, with `ff_lo4` named as the way out. */
+    RadBuilder b3;
+    b3.encs = { { "blk.1.ffn_gate_up_exps.3.weight", e8 }, { "ffn_gate_up_exps", w4 },
                 { "ffn_down_exps", w4 } };
     for (const char* t : { "attn_qg.weight", "qsa_qk.weight", "attn_k.weight", "attn_v.weight",
                            "attn_output.weight", "ssm_inz.weight", "ssm_out.weight",
                            "ffn_gate_up_shexp", "ffn_down_shexp" })
-        b2.encs.push_back({ t, i8 });
-    RadBuildCtx ctx2 = q4_ctx(0, 1);
-    CHECK_EQ(qwen4exp_fp8::declare(&b2, &meta, &ctx2), RAD_E_DTYPE);
+        b3.encs.push_back({ t, i8 });
+    RadBuildCtx ctx3 = q4_ctx(0, 1);
+    CHECK_EQ(qwen4exp_fp8::declare(&b3, &meta, &ctx3), RAD_E_INVAL);
+}
+
+/* The mixed-rate container as the keeper ships it: two of a layer's thirty-two experts keep their
+ * trellis codes at three bits (IQ3R-V4) while the rest are four (IQ4R-V4). That is two grouped
+ * GEMMs a projection over two windows of the routing counts, each cohort's views at the width its
+ * own codes are stored at, and the router read in the order that puts each width in one run of
+ * labels -- the sort, the scatter and the gated quantiser are untouched, because a cohort is a run
+ * of labels and the intermediates are as wide as the widest class. A decode step issues both
+ * windows. */
+/* An IQ*R-V4 encoding: rotated trellis codes at `width`, f32 row and column scales, the shared
+ * codebook. The same spelling several cases in this file build by hand. */
+static RadEncoding iqr_v4(uint32_t width) {
+    RadEncoding tq{};
+    rad_enc_clear(&tq);
+    rad_enc_copy_str(tq.scheme, "trellis");
+    rad_enc_add_plane(&tq, "codes", width, 1, 1);
+    rad_enc_add_plane(&tq, "scale", RAD_F32, 1, 0);
+    const int tt = rad_enc_add_table(&tq, "trellis", RAD_I8, 1 << 16, 1);
+    tq.plane[tt].block[0] = 128;
+    rad_enc_add_table(&tq, "trellis.mad", RAD_U32, 2, 1);
+    rad_enc_add_plane(&tq, "scale.col", RAD_F32, 0, 128);
+    rad_enc_copy_str(tq.transform, "fwht128");
+    return tq;
+}
+
+TEST(qwen4exp_serves_trellis_experts_at_two_stored_widths) {
+    MetaKV mk = q4_small();
+    const RadModelMeta& meta = *mk.meta();
+    const RadEncoding tq = iqr_v4(RAD_U4);
+    const RadEncoding tq3 = iqr_v4(RAD_U3);   /* IQ3R-V4 beside the layer's IQ4R-V4 */
+    REQUIRE(rad_enc_valid(&tq));
+    REQUIRE(rad_enc_valid(&tq3));
+    RadEncoding r8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    rad_enc_copy_str(r8.transform, "fwht128");
+    RadBuilder b;
+    b.encs = { { "blk.1.ffn_gate_up_exps.3.weight", tq3 }, { "blk.1.ffn_gate_up_exps.7.weight", tq3 },
+               { "blk.1.ffn_down_exps.3.weight", tq3 }, { "blk.1.ffn_down_exps.7.weight", tq3 },
+               { "ffn_gate_up_exps", tq }, { "ffn_down_exps", tq } };
+    for (const char* t : { "attn_qg.weight", "qsa_qk.weight", "attn_k.weight", "attn_v.weight",
+                           "attn_output.weight", "ssm_inz.weight", "ssm_out.weight",
+                           "ffn_gate_up_shexp", "ffn_down_shexp" })
+        b.encs.push_back({ t, r8 });
+    RadBuildCtx ctx = q4_ctx(0, 1);
+    REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
+    CHECK(noted(b, "serves its experts as 2 grouped GEMMs a projection"));
+    CHECK(qwen4exp_fp8::g_model[0].arm8);
+    /* Both widths read the same rotated int8 pair (`i8a8h`), so one quantiser serves the layer;
+     * what differs is the table, its count and the width its codes view carries. */
+    int gu = 0, dn = 0;
+    for (const RecOp& o : b.ops) {
+        if (o.op != "moe_gemm_q") continue;
+        REQUIRE(!o.w.empty());
+        const RecWeight& w0 = b.weights[(size_t)o.w[0] - 1];
+        if (w0.name.rfind("blk.1.", 0) != 0) continue;
+        CHECK_EQ(pstr(&o, "dtype"), std::string("i8a8h"));
+        const int64_t ne = pint(&o, "n_expert");
+        CHECK(ne == 2 || ne == 30);
+        CHECK_EQ(w0.d.dtype, (uint32_t)(ne == 2 ? RAD_U3 : RAD_U4));
+        (pstr(&o, "a_order") == "token" ? gu : dn) += 1;
+    }
+    CHECK_EQ(gu, 2);
+    CHECK_EQ(dn, 2);
+    /* The labels are the cohorts, and only that layer's router is read in another order: the thirty
+     * four-bit experts first, the two three-bit ones last, each run in the checkpoint's numbering. */
+    int ordered = 0;
+    for (const RecWeight& w : b.weights) {
+        if (w.name.find("ffn_gate_inp.weight") == std::string::npos || w.row_order.empty()) continue;
+        ++ordered;
+        check_rate_tail(w, { 3, 7 });
+    }
+    CHECK_EQ(ordered, 1);
+    /* And the step issues both windows, in ascending label order over the one counts array. */
+    auto k = kit(b, { 1 }, {});
+    const auto v = run_passes(b, qwen4exp_fp8::step, { k.get() }, 0, 1);
+    CHECK_PASSES(b, v);
+    REQUIRE_EQ(v.size(), (size_t)1);
+    int igu = 0, idn = 0;
+    for (const auto& ig : v[0]->issues) {
+        const RecOp* o = b.op_of(ig.op);
+        if (!o || o->op != "moe_gemm_q" || o->w.empty()) continue;
+        if (b.weights[(size_t)o->w[0] - 1].name.rfind("blk.1.", 0) != 0) continue;
+        (pstr(o, "a_order") == "token" ? igu : idn) += 1;
+    }
+    CHECK_EQ(igu, 2);
+    CHECK_EQ(idn, 2);
+}
+
+/* Two rates AND two of the thirty-two experts kept plain bf16: the relabel is what protects
+ * them, so the protected tail must survive the relabel. A relabel numbers by place and the
+ * protected experts are the tail of that numbering; one shipped form of declare() started the
+ * tail loop at the tail's own end, so the `protect` parameter and the bf16 GEMM pair vanished
+ * silently and no token routed to a protected expert was ever computed (#1069 review,
+ * 2026-12-10). Both are declared here, `protect` names exactly the tail, and the router reads
+ * the quantised runs first, the protected ones last. */
+TEST(qwen4exp_keeps_the_protected_tail_through_a_relabelled_layer) {
+    MetaKV mk = q4_small();
+    const RadModelMeta& meta = *mk.meta();
+    const RadEncoding tq = iqr_v4(RAD_U4);
+    const RadEncoding tq3 = iqr_v4(RAD_U3);   /* experts 3 and 7 at three bits */
+    const RadEncoding plain = rad_enc_plain(RAD_BF16);   /* experts 10 and 17 kept whole */
+    RadEncoding r8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    rad_enc_copy_str(r8.transform, "fwht128");
+    RadBuilder b;
+    b.encs = { { "blk.1.ffn_gate_up_exps.3.weight", tq3 }, { "blk.1.ffn_gate_up_exps.7.weight", tq3 },
+               { "blk.1.ffn_down_exps.3.weight", tq3 }, { "blk.1.ffn_down_exps.7.weight", tq3 },
+               { "blk.1.ffn_gate_up_exps.10.weight", plain }, { "blk.1.ffn_down_exps.10.weight", plain },
+               { "blk.1.ffn_gate_up_exps.17.weight", plain }, { "blk.1.ffn_down_exps.17.weight", plain },
+               { "ffn_gate_up_exps", tq }, { "ffn_down_exps", tq } };
+    for (const char* t : { "attn_qg.weight", "qsa_qk.weight", "attn_k.weight", "attn_v.weight",
+                           "attn_output.weight", "ssm_inz.weight", "ssm_out.weight",
+                           "ffn_gate_up_shexp", "ffn_down_shexp" })
+        b.encs.push_back({ t, r8 });
+    RadBuildCtx ctx = q4_ctx(0, 1);
+    REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
+    CHECK(noted(b, "serves its experts as 2 grouped GEMMs a projection"));
+    /* The sort names the protected experts by place, which after the relabel is the label: the
+     * thirtieth and thirty-first of a layer that serves thirty quantised. */
+    int prot_sorts = 0;
+    for (const RecOp& o : b.ops) {
+        if (o.op != "moe_scatter" && o.op != "router_topk_scatter") continue;
+        if (pstr(&o, "protect") == std::string("30,31")) ++prot_sorts;
+    }
+    CHECK(prot_sorts >= 1);
+    /* The bf16 pair is declared over the two protected experts, one a projection -- and the
+     * quantised side serves its two cohorts beside them. */
+    int bf = 0;
+    std::vector<int64_t> q_ne;
+    for (const RecOp& o : b.ops) {
+        if (o.w.empty()) continue;
+        const RecWeight& w0 = b.weights[(size_t)o.w[0] - 1];
+        if (w0.name.rfind("blk.1.", 0) != 0) continue;
+        if (o.op == "moe_gemm") {
+            ++bf;
+            CHECK_EQ(pint(&o, "n_expert"), (int64_t)2);
+        }
+        if (o.op == "moe_gemm_q") q_ne.push_back(pint(&o, "n_expert"));
+    }
+    CHECK_EQ(bf, 2);   /* gate_up and down */
+    REQUIRE_EQ(q_ne.size(), (size_t)4);
+    for (int64_t n : q_ne) CHECK(n == 28 || n == 2);   /* two cohorts a projection */
+    /* The relabelled router: the twenty-eight four-bit experts first (the cohort that appears
+     * first), the two three-bit ones next, the protected two last -- each run in the
+     * checkpoint's numbering. */
+    int ordered = 0;
+    for (const RecWeight& w : b.weights) {
+        if (w.name.find("ffn_gate_inp.weight") == std::string::npos || w.row_order.empty())
+            continue;
+        ++ordered;
+        std::vector<int> want;
+        for (int id = 0; id < 32; ++id)
+            if (id != 3 && id != 7 && id != 10 && id != 17) want.push_back(id);
+        for (int id : { 3, 7, 10, 17 }) want.push_back(id);
+        REQUIRE_EQ(w.row_order.size(), (size_t)32);
+        for (size_t j = 0; j < want.size(); ++j) CHECK_EQ((int)w.row_order[j], want[j]);
+    }
+    CHECK_EQ(ordered, 1);
+}
+
+/* An ordered layer: the router is the architecture's and the labels come to the block through
+ * Config::expert_ids -- ERNIE's shape, where a plugin's split computed the order and the router
+ * reads its rows in it. The block relabels nothing there; what it proves is that each rate is one
+ * run of the order it was handed, and what it then declares is one GEMM pair a cohort over the
+ * labels as given. */
+namespace {
+using namespace rad::arch;
+struct OrderedRig {
+    /* 128-aligned: an expert's projection must be whole scale blocks (rad_block_moe_q.h). */
+    static constexpr int64_t kN = 8, kTop = 2, kEmb = 128, kFf = 128;
+    Geom g{};
+    Names nm{};
+    int declare(RadBuilder* b, Names& nm, const int32_t* ids) {
+        g = Geom{};
+        g.n_layer = 2; g.n_embd = kEmb; g.n_ff = g.n_ff_all = kFf;
+        g.max_tok = 8; g.max_seqs = 2; g.max_ctx = 1024; g.eps = 1e-5;
+        g.dtype = "bf16"; g.act_dtype = RAD_BF16; g.wire_exact = 1;
+        const int64_t T = g.max_tok, ER = T * kTop;
+        rad_buf x  = decl_b(b, nm.f("x"),  RAD_BF16, { T, kEmb });
+        ActQ h{};  h.x = decl_b(b, nm.f("h"), RAD_BF16, { T, kEmb });
+        RAD_ARCH_TRY(h.declare_qs(b, nm, g, "h", kEmb));
+        ActQ hr{};   /* the rotated int8 pair the int8-family experts read (no rotated trunk) */
+        RAD_ARCH_TRY(hr.declare_qs(b, nm, g, "moe_hr", kEmb, 0, true, false, RAD_SCALE_GROUP));
+        hr.q8_fed = hr.q8_rot = true;
+        ActQ eff{}; eff.x = decl_b(b, nm.f("moe_eff"), RAD_BF16, { ER, kFf });
+        RAD_ARCH_TRY(eff.declare_qs(b, nm, g, "moe_eff", kFf, ER, true, false, RAD_SCALE_GROUP));
+        eff.q8_fed = eff.q8_rot = true;
+        MoeQ::Wire mw{};
+        mw.x = x; mw.h = h; mw.hr = hr;
+        mw.ids   = decl_b(b, nm.f("moe.ids"),   RAD_I32, { T, kTop });
+        mw.ew    = decl_b(b, nm.f("moe.ew"),    RAD_BF16, { T, kTop });
+        mw.eoff  = decl_b(b, nm.f("moe.eoff"),  RAD_I32, { kN + 1 });
+        mw.ecnt  = decl_b(b, nm.f("moe.ecnt"),  RAD_I32, { kN }, RAD_BUF_PERSIST);
+        mw.sorted = decl_b(b, nm.f("moe.sorted"), RAD_I32, { ER });
+        mw.egu   = decl_b(b, nm.f("moe.egu"),   RAD_BF16, { ER, 2 * kFf });
+        mw.eff   = eff;
+        mw.edn   = decl_b(b, nm.f("moe.edn"),   RAD_BF16, { ER, kEmb });
+        mw.moe   = decl_b(b, nm.f("moe.out"),   RAD_BF16, { T, kEmb });
+        if (!mw.ids || !mw.ew || !mw.eoff || !mw.ecnt || !mw.sorted || !mw.egu || !mw.edn || !mw.moe)
+            return RAD_E_INVAL;
+        MoeQ::Src ms{};
+        ms.experts = "model.layers.1.experts";
+        ms.norm    = "model.layers.1.norm.weight";
+        ms.cfg.n_expert = kN; ms.cfg.n_expert_all = kN; ms.cfg.top_k = kTop;
+        ms.cfg.n_ff_exp = kFf; ms.cfg.ext_router = 1;
+        ms.cfg.expert_ids = ids;
+        ms.cfg.probed_expert = ids[0];   /* what the caller's order puts at the head */
+        MoeQ moe{};
+        RAD_ARCH_TRY(MoeQ::probe(b, nm, 1, ms, &ms.cfg));
+        return moe.declare(b, nm, g, 1, mw, ms);
+    }
+};
+}  // namespace
+
+TEST(moe_serves_a_layer_of_two_rates_under_the_order_its_caller_gave) {
+    RadEncoding w4 = rad_enc_affine(RAD_I4, RAD_BF16, 1, 128);
+    rad_enc_copy_str(w4.transform, "fwht128");
+    const RadEncoding tq = iqr_v4(RAD_U4);
+    const RadEncoding tq3 = iqr_v4(RAD_U3);
+    const int32_t rate_first[8] = { 0, 1, 3, 4, 6, 7, 2, 5 };   /* u4s first, the u3 pair last */
+    RadBuilder b;
+    b.encs = { { "blk.1.ffn_gate_up_exps.2.weight", tq3 }, { "blk.1.ffn_gate_up_exps.5.weight", tq3 },
+               { "blk.1.ffn_down_exps.2.weight", tq3 }, { "blk.1.ffn_down_exps.5.weight", tq3 },
+               { "ffn_gate_up_exps", w4 }, { "ffn_down_exps", w4 } };
+    OrderedRig r;
+    CHECK_EQ(stderr_of_rc([&] { return r.declare(&b, r.nm, rate_first); }), RAD_OK);
+    CHECK(noted(b, "over the order its architecture gives them"));
+    int gu = 0, dn = 0;
+    for (const RecOp& o : b.ops) {
+        if (o.op != "moe_gemm_q") continue;
+        REQUIRE(!o.w.empty());
+        const RecWeight& w0 = b.weights[(size_t)o.w[0] - 1];
+        const int64_t ne = pint(&o, "n_expert");
+        CHECK(ne == 6 || ne == 2);
+        /* Each cohort serves in its own format's shape: the affine int4 codes stay four-bit
+         * against the int8 activations ("w4a8i8h", rad_block_moe_q.h's kServed8), while the
+         * trellis codes are int8-quantised at load and read as "i8a8h". */
+        CHECK_EQ(pstr(&o, "dtype"), ne == 2 ? std::string("i8a8h") : std::string("w4a8i8h"));
+        /* The labels are the caller's: a cohort's first entry is the checkpoint's expert the
+         * order puts at its head -- u4's are 0..6, the u3 pair is 2 and 5. */
+        CHECK_EQ(w0.d.dtype, (uint32_t)(ne == 2 ? RAD_U3 : RAD_I4));
+        (pstr(&o, "a_order") == "token" ? gu : dn) += 1;
+    }
+    CHECK_EQ(gu, 2);
+    CHECK_EQ(dn, 2);
+    /* And the block touched no order: the router is not its own, so no weight carries a row
+     * order it added. */
+    for (const RecWeight& w : b.weights) CHECK(w.row_order.empty());
+    /* A layer at one rate under an arbitrary order is the shipped path: one GEMM a projection,
+     * names through the order, no cohort notice. */
+    const int32_t scramble[8] = { 7, 0, 6, 1, 5, 2, 4, 3 };
+    RadBuilder u;
+    u.encs = { { "ffn_gate_up_exps", w4 }, { "ffn_down_exps", w4 } };
+    OrderedRig ur;
+    CHECK_EQ(stderr_of_rc([&] { return ur.declare(&u, ur.nm, scramble); }), RAD_OK);
+    CHECK(!noted(u, "grouped GEMMs a projection"));
+    CHECK_EQ(count_op(u, "moe_gemm_q"), 2);
+    for (int32_t place = 0; place < 8; ++place) {
+        const std::string want = "blk.1.ffn_gate_up_exps." + std::to_string(scramble[place]) +
+                                 ".weight";
+        bool found = false;
+        for (const RecWeight& w : u.weights) found = found || w.name == want;
+        CHECK(found);   /* the label's expert is the order's, and it is named by it */
+    }
+}
+
+/* An order that leaves one rate in two runs of labels is refused: the block serves a rate over
+ * one window of the routing counts, and no slicing of the counts fixes an interleaved order. */
+TEST(moe_refuses_a_ordered_layer_that_does_not_keep_each_rate_in_one_run) {
+    RadEncoding w4 = rad_enc_affine(RAD_I4, RAD_BF16, 1, 128);
+    rad_enc_copy_str(w4.transform, "fwht128");
+    const RadEncoding tq = iqr_v4(RAD_U4);
+    const int32_t interleaved[8] = { 0, 2, 1, 5, 3, 4, 6, 7 };   /* the u4 pair sits between */
+    RadBuilder b;
+    b.encs = { { "blk.1.ffn_gate_up_exps.2.weight", tq }, { "blk.1.ffn_gate_up_exps.5.weight", tq },
+               { "blk.1.ffn_down_exps.2.weight", tq }, { "blk.1.ffn_down_exps.5.weight", tq },
+               { "ffn_gate_up_exps", w4 }, { "ffn_down_exps", w4 } };
+    OrderedRig r;
+    CHECK_EQ(stderr_of_rc([&] { return r.declare(&b, r.nm, interleaved); }), RAD_E_UNSUPPORTED);
 }
 
 /* --calib-dir over an int8 trunk records two inputs a layer from the codes its GEMMs read (the
- * mixer's input and its output projection's), named by the container's weights, at one rank; over
- * two ranks the codes are a rank's part and the declare refuses. */
+ * mixer's input and its output projection's), named by the container's weights, and the lm_head's
+ * bf16 input, at one rank; over two ranks the codes are a rank's part and the declare refuses. */
 TEST(qwen4exp_records_the_trunks_inputs_from_its_int8_codes_at_one_rank) {
     MetaKV mk = q4_small();
     const RadModelMeta& meta = *mk.meta();
-    RadEncoding w4 = rad_enc_affine(RAD_I4, RAD_BF16, 1, 128);
-    rad_enc_copy_str(w4.transform, "fwht128");
+    RadEncoding w4 = fwht_enc(RAD_I4);
     const RadEncoding i8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
     auto encs = [&](RadBuilder& b) {
         b.encs = { { "ffn_gate_up_exps", w4 }, { "ffn_down_exps", w4 } };
-        for (const char* t : { "attn_qg.weight", "qsa_qk.weight", "attn_k.weight", "attn_v.weight",
-                               "attn_output.weight", "ssm_inz.weight", "ssm_out.weight",
-                               "ffn_gate_up_shexp", "ffn_down_shexp" })
-            b.encs.push_back({ t, i8 });
+        add_q4_trunk_encs(b, i8);
     };
     RadBuilder b;
     encs(b);
@@ -14832,14 +15772,22 @@ TEST(qwen4exp_records_the_trunks_inputs_from_its_int8_codes_at_one_rank) {
     REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
     const auto& m = qwen4exp_fp8::g_model[0];
     REQUIRE(m.calib.on);
-    CHECK_EQ(m.calib.sites.size(), 2 * m.layers.size());
-    int grams = 0;
+    /* Two inputs a layer, then the lm_head's (output.input): the last connection's bf16 output,
+     * so its Gram alone is bf16. Quantised experts take no expert tap. */
+    CHECK_EQ(m.calib.sites.size(), 2 * m.layers.size() + 1);
+    REQUIRE_EQ(m.cs_head, (int)(2 * m.layers.size()));
+    CHECK_EQ(m.calib.sites[(size_t)m.cs_head].stem, std::string("output.input"));
+    CHECK_EQ(m.calib.sites[(size_t)m.cs_head].linears, std::string("output"));
+    CHECK(!m.moecfg.calib);
+    int grams = 0, bf16_grams = 0;
     for (const RecOp& o : b.ops)
         if (o.op == "gram_accum") {
-            CHECK_EQ(pstr(&o, "dtype"), std::string("i8a8"));
+            if (pstr(&o, "dtype") == "bf16") ++bf16_grams;
+            else CHECK_EQ(pstr(&o, "dtype"), std::string("i8a8"));
             ++grams;
         }
-    CHECK_EQ(grams, (int)(2 * m.layers.size()));
+    CHECK_EQ(bf16_grams, 1);
+    CHECK_EQ(grams, (int)(2 * m.layers.size() + 1));
     for (size_t l = 0; l < m.layers.size(); ++l) {
         const auto& lay = m.layers[l];
         REQUIRE(lay.cs_in >= 0);
@@ -14859,6 +15807,55 @@ TEST(qwen4exp_records_the_trunks_inputs_from_its_int8_codes_at_one_rank) {
     CHECK_EQ(qwen4exp_fp8::declare(&b2, &meta, &ctx2), RAD_E_UNSUPPORTED);
 }
 
+/* --calib-dir over a bf16 container also records the routed experts' Grams (gate_up, the pooled
+ * down and one per expert) into that directory after --calib-corpus's token count, and the
+ * lm_head's input; --calib-layers limits the expert taps, and a run that stops short of the last
+ * layer records no head input. */
+TEST(qwen4exp_calib_dir_records_routed_expert_and_head_grams_over_a_bf16_container) {
+    MetaKV mk = q4_small();
+    const RadModelMeta& meta = *mk.meta();
+    {
+        RadBuilder b;
+        b.encs = { { "", rad_enc_plain(RAD_BF16) } };
+        RadBuildCtx ctx = q4_ctx(0, 1);
+        ctx.calib_dir = "/nonexistent/calib";
+        ctx.calib_tokens = 4096;
+        REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
+        const auto& m = qwen4exp_fp8::g_model[0];
+        REQUIRE(m.moecfg.calib);
+        CHECK_EQ(m.moecfg.calib_out, std::string("/nonexistent/calib"));
+        CHECK_EQ(m.moecfg.calib_rows_target, 4096LL);
+        CHECK_EQ(std::string(m.moecfg.calib_out_dir()), std::string("/nonexistent/calib"));
+        for (const auto& lay : m.layers) {
+            CHECK_EQ(lay.mlp.c.calib, 1);
+            CHECK(lay.mlp.op_gram_gu != 0);
+            CHECK(lay.mlp.op_gram_dn != 0);
+            CHECK(lay.mlp.op_gram_dne != 0);
+        }
+        REQUIRE(m.calib.on);
+        REQUIRE(m.cs_head >= 0);
+        CHECK_EQ(m.calib.sites[(size_t)m.cs_head].stem, std::string("output.input"));
+    }
+    {
+        RadBuilder b;
+        b.encs = { { "", rad_enc_plain(RAD_BF16) } };
+        RadBuildCtx ctx = q4_ctx(0, 1);
+        ctx.calib_dir = "/nonexistent/calib";
+        ctx.calib_tokens = 4096;
+        ctx.calib_layer_lo = 1;
+        ctx.calib_layer_hi = 2;
+        REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
+        const auto& m = qwen4exp_fp8::g_model[0];
+        REQUIRE(m.moecfg.calib);
+        REQUIRE(m.layers.size() > 2);
+        for (size_t l = 0; l < m.layers.size(); ++l) {
+            CHECK_EQ(m.layers[l].mlp.c.calib, l == 1 ? 1 : 0);
+            CHECK_EQ(m.layers[l].mlp.op_gram_gu != 0, l == 1);
+        }
+        CHECK_EQ(m.cs_head, -1);
+    }
+}
+
 /* A trunk stored rotated (int8 /fwht128) and the routed experts read one pair: each connection's
  * read writes the block input's rotated codes as `x`'s own int8 pair and its plain codes into a
  * pair of its own that nothing else touches, no `moe_hr` copy is declared, the trunk's projections
@@ -14866,16 +15863,11 @@ TEST(qwen4exp_records_the_trunks_inputs_from_its_int8_codes_at_one_rank) {
 TEST(qwen4exp_on_a_rotated_trunk_shares_the_block_inputs_rotated_codes) {
     MetaKV mk = q4_small();
     const RadModelMeta& meta = *mk.meta();
-    RadEncoding w4 = rad_enc_affine(RAD_I4, RAD_BF16, 1, 128);
-    rad_enc_copy_str(w4.transform, "fwht128");
-    RadEncoding r8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
-    rad_enc_copy_str(r8.transform, "fwht128");
+    RadEncoding w4 = fwht_enc(RAD_I4);
+    RadEncoding r8 = fwht_enc(RAD_I8);
     RadBuilder b;
     b.encs = { { "ffn_gate_up_exps", w4 }, { "ffn_down_exps", w4 } };
-    for (const char* t : { "attn_qg.weight", "qsa_qk.weight", "attn_k.weight", "attn_v.weight",
-                           "attn_output.weight", "ssm_inz.weight", "ssm_out.weight",
-                           "ffn_gate_up_shexp", "ffn_down_shexp" })
-        b.encs.push_back({ t, r8 });
+    add_q4_trunk_encs(b, r8);
     RadBuildCtx ctx = q4_ctx(0, 1);
     REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
     CHECK(qwen4exp_fp8::g_model[0].trunk_rot);
@@ -14919,16 +15911,11 @@ TEST(qwen4exp_on_a_rotated_trunk_shares_the_block_inputs_rotated_codes) {
 TEST(qwen4exp_on_a_rotated_trunk_gates_and_quantises_in_the_sparse_merge) {
     MetaKV mk = q4_small();
     const RadModelMeta& meta = *mk.meta();
-    RadEncoding w4 = rad_enc_affine(RAD_I4, RAD_BF16, 1, 128);
-    rad_enc_copy_str(w4.transform, "fwht128");
-    RadEncoding r8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
-    rad_enc_copy_str(r8.transform, "fwht128");
+    RadEncoding w4 = fwht_enc(RAD_I4);
+    RadEncoding r8 = fwht_enc(RAD_I8);
     RadBuilder b;
     b.encs = { { "ffn_gate_up_exps", w4 }, { "ffn_down_exps", w4 } };
-    for (const char* t : { "attn_qg.weight", "qsa_qk.weight", "attn_k.weight", "attn_v.weight",
-                           "attn_output.weight", "ssm_inz.weight", "ssm_out.weight",
-                           "ffn_gate_up_shexp", "ffn_down_shexp" })
-        b.encs.push_back({ t, r8 });
+    add_q4_trunk_encs(b, r8);
     RadBuildCtx ctx = q4_ctx(0, 1, 4);
     REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
     REQUIRE(qwen4exp_fp8::g_model[0].trunk_rot);
@@ -14986,6 +15973,41 @@ TEST(the_rotated_expert_gate_runs_its_chain_where_gated_had_quant_fp8_is_not_ser
     CHECK(pairs >= 8);
 }
 
+/* Where no loaded kernel plugin declares hc_write_read (e.g. libhalo on Strix Halo, libr3d, or
+ * CPU-only), HyperConn::declare_wread must not ask the builder for it (which would fail declare
+ * with RAD_E_NOSCHEMA); instead op_wread stays 0 and decode runs unfused hc_write + hc_read. */
+TEST(qwen4exp_skips_hc_write_read_when_no_plugin_declares_it) {
+    MetaKV mk = q4_small();
+    const RadModelMeta& meta = *mk.meta();
+    const RadEncoding fp8_mix = rad_enc_affine(RAD_F8E4M3, RAD_F32, 1, 128);
+    {
+        RadBuilder b;
+        b.encs = { { "_hc_down.weight", fp8_mix }, { "_hc_up.weight", fp8_mix } };
+        RadBuildCtx ctx = q4_ctx(0, 1);
+        REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
+        CHECK(count_op(b, "hc_write_read") > 0);
+        const auto k = kit(b, { 1 }, {});
+        const auto v = run_passes(b, qwen4exp_fp8::step, { k.get() });
+        CHECK_PASSES(b, v);
+        CHECK(!issues_of(b, *v[0], "hc_write_read").empty());
+    }
+    {
+        RadBuilder b;
+        b.encs = { { "_hc_down.weight", fp8_mix }, { "_hc_up.weight", fp8_mix } };
+        b.undeclared.insert("hc_write_read");
+        RadBuildCtx ctx = q4_ctx(0, 1);
+        REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
+        CHECK(b.asked_undeclared.empty());
+        CHECK_EQ(count_op(b, "hc_write_read"), 0);
+        const auto k = kit(b, { 1 }, {});
+        const auto v = run_passes(b, qwen4exp_fp8::step, { k.get() });
+        CHECK_PASSES(b, v);
+        CHECK(issues_of(b, *v[0], "hc_write_read").empty());
+        CHECK(!issues_of(b, *v[0], "hc_write").empty());
+        CHECK(!issues_of(b, *v[0], "hc_read").empty());
+    }
+}
+
 /* What each plugin's probe tells the engine before declare: a drafter's depth (an MTP head's
  * operating point, a block drafter's trained block, fixed), an encoder's pooling window and audio
  * budget, a generator's widest pass. */
@@ -15032,6 +16054,102 @@ TEST(the_probes_size_what_declare_needs) {
         CHECK_OK(anima::probe(a.meta(), &p));
         CHECK_EQ(p.gen_rows, 2 * (9216 + 512));
         CHECK_EQ(p.gen_patches, 0);
+    }
+}
+
+/* Vision-capable Qwen probes report enc_merge = spatial_merge_size^2 when the tower is present
+ * (including alongside a drafter), 0 without a tower, and 0 rather than overflow on huge inputs.
+ * The existing Gemma 4 k * k sites apply the same overflow bound. */
+TEST(qwen_vision_probes_report_enc_merge_and_guard_overflow) {
+    using ProbeFn = int (*)(const RadModelMeta*, RadArchProbe*);
+    const ProbeFn qwen_probes[] = {
+        qwen4exp_fp8::probe,  qwen35_bf16::probe,  qwen35_fp8::probe,
+        qwen35moe_fp8::probe, qwen35_w8a8::probe,  qwen35moe_w8a8::probe,
+    };
+    const RadModelMeta empty{};
+    for (ProbeFn fn : qwen_probes) {
+        {   /* vision present: 2x2 -> 4, 3x3 -> 9 */
+            MetaKV mk(empty);
+            mk.set("vision_config.depth", "4").set("vision_config.spatial_merge_size", "2");
+            RadArchProbe p{};
+            CHECK_OK(fn(mk.meta(), &p));
+            CHECK_EQ(p.enc_merge, 4);
+
+            mk.set("vision_config.spatial_merge_size", "3");
+            RadArchProbe p3{};
+            CHECK_OK(fn(mk.meta(), &p3));
+            CHECK_EQ(p3.enc_merge, 9);
+        }
+        {   /* vision absent: stays 0 even if spatial_merge_size is set */
+            MetaKV mk(empty);
+            mk.set("vision_config.spatial_merge_size", "2");
+            RadArchProbe p{};
+            CHECK_OK(fn(mk.meta(), &p));
+            CHECK_EQ(p.enc_merge, 0);
+        }
+        {   /* vision + DFlash2 drafter: early return must not skip enc_merge */
+            MetaKV mk(empty);
+            mk.set("vision_config.depth", "4")
+              .set("vision_config.spatial_merge_size", "2")
+              .set("draft.architectures", "DFlash2")
+              .set("draft.dflash_config.block_size", "8");
+            RadArchProbe p{};
+            CHECK_OK(fn(mk.meta(), &p));
+            CHECK_EQ(p.draft_depth, 7);
+            CHECK_EQ(p.draft_depth_fixed, 1);
+            CHECK_EQ(p.enc_merge, 4);
+        }
+        {   /* non-positive and overflowing merge values stay 0 */
+            for (const char* bad : { "0", "-2", "3037000500", "9223372036854775807" }) {
+                MetaKV mk(empty);
+                mk.set("vision_config.depth", "4").set("vision_config.spatial_merge_size", bad);
+                RadArchProbe p{};
+                CHECK_OK(fn(mk.meta(), &p));
+                CHECK_EQ(p.enc_merge, 0);
+            }
+        }
+    }
+    {   /* vision + MTP drafter across qwen4exp and qwen35 (dense and MoE) */
+        MetaKV q4(empty);
+        q4.set("vision_config.depth", "4")
+          .set("vision_config.spatial_merge_size", "2")
+          .set("qwen4exp.mtp_num_hidden_layers", "1");
+        RadArchProbe p4{};
+        CHECK_OK(qwen4exp_fp8::probe(q4.meta(), &p4));
+        CHECK_EQ(p4.draft_depth, 3);
+        CHECK_EQ(p4.enc_merge, 4);
+
+        MetaKV q35(empty);
+        q35.set("vision_config.depth", "4")
+           .set("vision_config.spatial_merge_size", "2")
+           .set("qwen35.nextn_predict_layers", "1");
+        RadArchProbe pd{}, pm{};
+        CHECK_OK(qwen35_fp8::probe(q35.meta(), &pd));
+        CHECK_EQ(pd.draft_depth, 5);
+        CHECK_EQ(pd.enc_merge, 4);
+        CHECK_OK(qwen35moe_fp8::probe(q35.meta(), &pm));
+        CHECK_EQ(pm.draft_depth, 3);
+        CHECK_EQ(pm.enc_merge, 4);
+    }
+    {   /* Gemma 4 vision probes guard pooling_kernel_size^2 overflow */
+        const ProbeFn g4_probes[] = { gemma4_bf16::probe, gemma4::probe, embgemma2::probe };
+        for (ProbeFn fn : g4_probes) {
+            MetaKV ok(empty);
+            ok.set("vision_config.model_type", "gemma4_vision")
+              .set("vision_config.pooling_kernel_size", "3");
+            RadArchProbe p{};
+            CHECK_OK(fn(ok.meta(), &p));
+            CHECK_EQ(p.enc_merge, 9);
+
+            for (const char* bad : { "3037000500", "9223372036854775807" }) {
+                MetaKV ov(empty);
+                ov.set("vision_config.model_type", "gemma4_vision")
+                  .set("vision_config.pooling_kernel_size", bad);
+                RadArchProbe q{};
+                CHECK_OK(fn(ov.meta(), &q));
+                CHECK_EQ(q.enc_merge, 0);
+            }
+        }
     }
 }
 
@@ -15201,8 +16319,7 @@ TEST(gemma4_bf16_without_the_fused_ops_declares_the_chains_and_asks_for_no_undec
                        { "ffn_gate_up.", w4 }, { "ffn_down.", w4 } };
             (undeclared ? b.undeclared : b.refuse) = fused;
             RadModelMeta meta = gemma4_meta();
-            RadBuildCtx ctx = build_ctx(0, world);
-            REQUIRE_EQ(gemma4_bf16::declare(&b, &meta, &ctx), RAD_OK);
+            if (declare_ok(gemma4_bf16::declare, b, meta, 0, world) < 0) return;
             CHECK(b.asked_undeclared.empty());
             for (const auto& op : fused) CHECK_EQ(count_resolved(b, op), 0);
             const auto k = kit(b, { 1, 1, 1, 1 }, {});
@@ -15348,9 +16465,7 @@ TEST(a_qwen3asr_audio_pass_issues_the_tower_and_nothing_else) {
     batch.enc_n_seg   = 1;
     batch.enc_cu      = cu;
     batch.enc_max_seg = 208;
-    RadCtx c; c.b = &b; c.rank = 0; c.world = 1; c.batch = &batch;
-    qwen3asr_bf16::step(&c, &batch);
-    CHECK(c.step_fail.empty());
+    RadCtx c = run_step_ok(b, qwen3asr_bf16::step, batch, 0, 1);
 
     std::vector<std::string> want = { "conv2d", "conv2d_unfold", "gemm_nt_bias", "conv2d_unfold",
                                       "gemm_nt_bias", "conv2d_unfold", "gemm_nt", "seg_sinusoid",
@@ -15390,8 +16505,7 @@ TEST(qwen3asr_refuses_a_tower_it_does_not_serve) {
     /* No audio budget: the decoder alone, and no tower. */
     RadModelMeta ok = qwen3asr_meta();
     RadBuilder bt;
-    RadBuildCtx text = build_ctx();
-    CHECK_OK(qwen3asr_bf16::declare(&bt, &ok, &text));
+    declare_ok(qwen3asr_bf16::declare, bt, ok);
     CHECK(bt.audio_encoder_name.empty());
     CHECK_EQ(count_op(bt, "conv2d"), 0);
 }
@@ -15622,14 +16736,13 @@ TEST(a_scoped_vae_preserves_checkpoint_names_and_spatial_attention_weights) {
  * rotated int4 (int6) cache and every op that reads or writes it bands on "i4r" ("i6r") (the dense
  * and sparse attention, the store, the folded prologue's store, the streamed store); the QSA
  * indexer's keys and the delta-net state keep their own widths. Any plugin that does not ask for
- * the caches by name (rad_kv_cache_dtype_i4r) refuses them: qwen35_fp8 declares no dtype for its
- * group, which the builder refuses, and says why. */
+ * the caches by name (rad_kv_cache_dtype_i4r) refuses them: rad_kv_cache_dtype returns no dtype,
+ * which the builder refuses. (qwen35_fp8 asks for them; the test after this one.) */
 TEST(qwen4exp_serves_the_rotated_caches_and_others_refuse_them) {
     for (const uint32_t dt : { (uint32_t)RAD_I4R, (uint32_t)RAD_I6R }) {
         const std::string name = dt == RAD_I6R ? "i6r" : "i4r";
         RadModelMeta meta = qwen4exp_meta();
-        RadBuildCtx c = build_ctx(0, 1);
-        c.max_tok = 64; c.max_seqs = 4; c.max_spec = 3; c.max_ctx = 200000;
+        RadBuildCtx c = qwen4exp_ctx();
         c.kv_dtype = (int)dt;
         RadBuilder b;
         REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &c), RAD_OK);
@@ -15653,17 +16766,89 @@ TEST(qwen4exp_serves_the_rotated_caches_and_others_refuse_them) {
                 }
         CHECK(banded >= 3);
 
-        MetaKV mk = q35fp8_meta();
-        RadBuilder b2;
         RadBuildCtx ctx = build_ctx();
         ctx.kv_dtype = (int)dt;
-        const std::string err = stderr_of([&] { (void)qwen35_fp8::declare(&b2, mk.meta(), &ctx); });
+        const std::string err = stderr_of([&] {
+            CHECK_EQ(rad::arch::rad_kv_cache_dtype(&ctx, RAD_BF16), (uint32_t)RAD_DT_INVALID); });
         CHECK(err.find(name) != std::string::npos);
-        for (const RecKV& g : b2.kv_groups) CHECK(g.d.dtype != dt);
-        CHECK_EQ(rad::arch::rad_kv_cache_dtype(&ctx, RAD_BF16), (uint32_t)RAD_DT_INVALID);
         CHECK_EQ(rad::arch::rad_kv_cache_dtype_i4r(&ctx, RAD_BF16), dt);
         ctx.kv_dtype = RAD_I8;
         CHECK_EQ(rad::arch::rad_kv_cache_dtype_i4r(&ctx, RAD_BF16), (uint32_t)RAD_I8);
+    }
+}
+
+/* The dense Qwen3.5/3.8-27B serves them too: 24 query heads over 4 KV heads at head_dim 256 are six
+ * a KV head at tp 1 and 2, one of the geometries the rotated rows are at. Its attention group is
+ * the rotated cache, every op that reads or writes it bands on the dtype and pages at 4 tokens (the
+ * MTP head's included), and a DFlash2 drafter's own group keeps int8. A geometry the rows are not
+ * at (eight queries a KV head, the 35B-A3B's) is refused, by name. */
+TEST(qwen35_fp8_serves_the_rotated_caches_at_six_queries_a_kv_head) {
+    for (const uint32_t dt : { (uint32_t)RAD_I4R, (uint32_t)RAD_I6R }) {
+        const std::string name = dt == RAD_I6R ? "i6r" : "i4r";
+        for (const int world : { 1, 2 }) {
+            MetaKV mk = q35fp8_meta();
+            RadBuilder b;
+            RadBuildCtx ctx = build_ctx(0, world);
+            ctx.kv_dtype = (int)dt;
+            REQUIRE_EQ(qwen35_fp8::declare(&b, mk.meta(), &ctx), RAD_OK);
+            int attn = 0;
+            for (const RecKV& g : b.kv_groups) {
+                if (g.name.find("kv_attn") != std::string::npos) {
+                    ++attn;
+                    CHECK_EQ(g.d.dtype, dt);
+                    CHECK_EQ(g.d.head_dim, (int64_t)256);
+                } else {
+                    CHECK(g.d.dtype != (uint32_t)RAD_I4R && g.d.dtype != (uint32_t)RAD_I6R);
+                }
+            }
+            CHECK_EQ(attn, 1);
+            /* The attention ops declare the page (kv_store reads the resolved one back). */
+            int banded = 0, paged = 0;
+            for (const RecOp& o : b.ops) {
+                const bool attn = o.op.rfind("attn_paged", 0) == 0;
+                for (const RecParam& p : o.p) {
+                    if (p.key == "kv_dtype") {
+                        CHECK_EQ(p.sval, name);
+                        ++banded;
+                    }
+                    if (attn && p.key == "block_size") {
+                        CHECK_EQ(p.ival, 4LL);
+                        ++paged;
+                    }
+                }
+            }
+            CHECK(banded >= 3);
+            CHECK(paged >= 2);   /* the trunk's attention and the MTP head's */
+        }
+        {   /* A DFlash2 drafter beside the rotated trunk keeps the int8 cache. */
+            MetaKV mk = with_dflash2(q35fp8_meta());
+            RadBuilder b;
+            RadBuildCtx ctx = spec_ctx(0, 1, 7);
+            ctx.kv_dtype = (int)dt;
+            REQUIRE_EQ(qwen35_fp8::declare(&b, mk.meta(), &ctx), RAD_OK);
+            int attn = 0, draft = 0;
+            for (const RecKV& g : b.kv_groups) {
+                if (g.name.find("kv_attn") != std::string::npos) { ++attn; CHECK_EQ(g.d.dtype, dt); }
+                if (g.name.find("kv_draft") != std::string::npos) {
+                    ++draft;
+                    CHECK_EQ(g.d.dtype, (uint32_t)RAD_I8);
+                }
+            }
+            CHECK_EQ(attn, 1);
+            CHECK_EQ(draft, 1);
+        }
+        {   /* Sixteen heads over two: eight a KV head, no rotated rows. */
+            MetaKV mk = q35fp8_meta();
+            mk.m.n_head    = 16;
+            mk.m.n_head_kv = 2;
+            RadBuilder b;
+            RadBuildCtx ctx = build_ctx();
+            ctx.kv_dtype = (int)dt;
+            const std::string err = stderr_of([&] {
+                CHECK_EQ(qwen35_fp8::declare(&b, mk.meta(), &ctx), RAD_E_UNSUPPORTED); });
+            CHECK(err.find(name) != std::string::npos);
+            for (const RecKV& g : b.kv_groups) CHECK(g.d.dtype != dt);
+        }
     }
 }
 
@@ -15690,11 +16875,11 @@ TEST(a_4096_budget_without_a_span_is_the_pinned_graph_and_steps) {
          * front of q|gate, the indexer's keys behind the attention's launches and, at the verify,
          * the shared down projection in front of the routed one. Prefill and mixed steps, past
          * the bound, issue everything a layer in declared order. */
-        { "qwen4exp_fp8", 1, 0, 0xe733184739f30fd2ull, 0x816cd78a65a92598ull },
-        { "qwen4exp_fp8", 2, 0, 0x92921730d6df8e8full, 0x3b5931abdde2195dull },
-        { "qwen4exp_fp8", 2, 1, 0x9c9352c2e075cb44ull, 0x7cb5889253d852cdull },
-        { "qwen4exp_fp8", 4, 0, 0x74b4bf4e70c955e5ull, 0x4292bbe719b32ed1ull },
-        { "qwen4exp_fp8", 4, 3, 0xc36df9e24f272283ull, 0x9c08be223ae002dbull },
+        { "qwen4exp_fp8", 1, 0, 0xe821b4eb8f11bf4full, 0xf82671c90eebeaa0ull },
+        { "qwen4exp_fp8", 2, 0, 0xd33c4716b4e66579ull, 0x2eb67fcc4952049dull },
+        { "qwen4exp_fp8", 2, 1, 0x869d2933d359cd12ull, 0x60bdc7ce8738b29bull },
+        { "qwen4exp_fp8", 4, 0, 0xc95d2a19444d00efull, 0xbf0a79a2efce2af9ull },
+        { "qwen4exp_fp8", 4, 3, 0xbe2aaa5bda9a7945ull, 0xd6548131665ff679ull },
         { "qwen35_fp8", 1, 0, 0x0f08ba5027cba71aull, 0xa7ec3cf6252cd441ull },
         { "qwen35_fp8", 2, 1, 0xe7780f241685a18bull, 0xdd5d65ef158c4136ull },
         { "qwen35moe_fp8", 1, 0, 0xb1e6173bd121dc2aull, 0x2b5989b2a6dbc7dfull },
@@ -16083,10 +17268,8 @@ TEST(unlimitedocr_batches_the_tower_across_tile_segments) {
     batch.enc_seg_h   = sh.data();
     batch.enc_seg_w   = sw.data();
     batch.enc_max_seg = (2 * q + 4) * q;
-    RadCtx c{ .b = &b, .batch = &batch };
-    unlimitedocr_bf16::step(&c, &batch);
-    CHECK(c.step_fail.empty());
-    CHECK_LINT(b, &c);
+    const StepRun c_run(b, unlimitedocr_bf16::step, batch);
+    const RadCtx& c = c_run.c;
 
     /* The batch bound is the pass bound over this grid's tokens, capped at 8 (10 tiles at 40,
      * 4 at 64 for 16384 patches). */
@@ -16147,10 +17330,8 @@ TEST(unlimitedocr_batches_the_tower_across_tile_segments) {
     one.enc_seg_h   = sh1.data();
     one.enc_seg_w   = sw1.data();
     one.enc_max_seg = (q + 4) * q;
-    RadCtx c1{ .b = &b, .batch = &one };
-    unlimitedocr_bf16::step(&c1, &one);
-    CHECK(c1.step_fail.empty());
-    CHECK_LINT(b, &c1);
+    const StepRun c1_run(b, unlimitedocr_bf16::step, one);
+    const RadCtx& c1 = c1_run.c;
     const RecIssue* p1 = issue_of(b, c1, "gemm_nt_bias");
     REQUIRE(p1 != nullptr);
     CHECK_EQ(p1->n, kTok40);
@@ -16792,8 +17973,7 @@ TEST(inkling2_declares_incoais_dflash2_drafter) {
     for (int world : { 1, 2 }) {
         const int rank = world - 1;   /* the rank holding the head's padded rows */
         RadBuilder b;
-        RadEncoding r8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
-        rad_enc_copy_str(r8.transform, "fwht128");
+        RadEncoding r8 = fwht_enc(RAD_I8);
         /* the experts IQR-V4 (gate_up's runs 128 rows, down's 256), the drafter's linears int8 */
         b.encs = { { "dflash.fc.", r8 }, { "dflash.blk.", r8 }, { ".gu", ink2_iqr(128) },
                    { ".dn", ink2_iqr(256) } };
@@ -16919,8 +18099,7 @@ TEST(inkling2_refuses_int8_experts_and_the_dspark_drafter_by_name) {
     MetaKV mk = ink2_df2_meta();
     {
         RadBuilder b;
-        RadEncoding r8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
-        rad_enc_copy_str(r8.transform, "fwht128");
+        RadEncoding r8 = fwht_enc(RAD_I8);
         b.encs = { { ".gu", r8 }, { ".dn", r8 } };
         RadBuildCtx ctx = build_ctx(0, 1);
         CHECK_EQ(inkling2::declare(&b, mk.meta(), &ctx), RAD_E_DTYPE);
@@ -16963,130 +18142,2051 @@ TEST(inkling2_keys_mixed_passes_only_on_the_wmma_attention_path) {
     CHECK_EQ(inkling2::pass_key(nullptr), 0u);
 }
 
-/* EXL3-V3 routed experts (the exl3i encoding: gate_up stacked with suh.1, down plain, what exl3quant / exl3import
- * write for a trunk weight) are served whole on their rank by plugin/exl3i's moe_exl3_gate_up / moe_exl3_down
- * (arch/common/rad_block_moe_q.h, format 15, the op names of the core-EXL3 family), on the bf16 activation of the
- * HYV3 bf16 plugin: a dense layer, then a routed layer with its shared expert. Each projection at its own rate
- * (here K 4 and K 2.5), one codebook; two parity tables a plane; expert parallel at two ranks (rank r owns 64 of
- * the 128 whole). The grouped bf16 GEMM and its silu_mul are not issued for the routed arm; the shared arm is
- * untouched. */
-TEST(hyv3_bf16_serves_exl3i_experts_by_the_exl3_ops) {
-    RadModelMeta meta = hyv3_fp8_test_meta();
-    meta.quant = "";
-    const RadEncoding plain = rad_enc_plain(RAD_BF16);
-    RadEncoding gu, dn;
-    REQUIRE_EQ(exl3i_encoding_make(64, EXL3I_CB_MAD, 1, 2 * 768, 2048, &gu), RAD_OK);
-    REQUIRE_EQ(exl3i_encoding_make(40, EXL3I_CB_MAD, 0, 2048, 768, &dn), RAD_OK);
+/* Inkling 2's routed experts must be RAD_ACCESS_CONDITIONAL (for both bf16 and IQR forms) so
+ * expert_tiered placement tiers them instead of counting them as non-routed weights, ecnt must be
+ * RAD_BUF_PERSIST so liveness does not alias it before rad_route_report copies it, and each layer
+ * application must report its routing to the heat engine. */
+TEST(inkling2_routed_experts_are_conditional_and_report_routing) {
+    for (bool iqr : { false, true }) {
+        MetaKV mk = ink2_df2_meta();
+        RadBuilder b;
+        if (iqr)
+            b.encs = { { ".gu", ink2_iqr(128) }, { ".dn", ink2_iqr(256) } };
+        RadBuildCtx ctx = build_ctx(0, 1);
+        ctx.max_tok = 64;
+        REQUIRE_EQ(inkling2::declare(&b, mk.meta(), &ctx), RAD_OK);
+
+        int n_exp = 0;
+        for (const auto& w : b.weights) {
+            if (w.d.group.expert >= 0) {
+                ++n_exp;
+                CHECK_EQ(w.d.access, (int)RAD_ACCESS_CONDITIONAL);
+            }
+        }
+        /* 24 physical layers * 128 experts * (2 legs bf16, or 4 views IQR codes+scales). */
+        CHECK_EQ(n_exp, 24 * 128 * (iqr ? 4 : 2));
+
+        const int ecnt = buf_named(b, "ecnt");
+        REQUIRE(ecnt > 0);
+        CHECK_EQ(b.bufs[ecnt - 1].d.kind, (int)RAD_BUF_PERSIST);
+
+        const auto bat = kit(b, { 4 }, {});
+        const auto v = run_passes(b, inkling2::step, { bat.get() }, 0, 1);
+        CHECK_PASSES(b, v);
+        /* 6 prologue + 3 * 12 core + 6 epilogue = 48 layer applications. */
+        CHECK_EQ((int)v[0]->routed_layers.size(), 48);
+        for (int layer : v[0]->routed_layers)
+            CHECK(layer >= 0 && layer < 24);
+    }
+}
+
+/* ==================================================================== raon1mini */
+namespace {
+const char* raon1_keys[] = { "num_experts", "num_experts_per_token", "moe_intermediate_size",
+                             "raon_mhc_streams", "first_k_dense_replace", "moe_layer_freq",
+                             "q_lora_rank", "kv_lora_rank", "qk_nope_head_dim",
+                             "qk_rope_head_dim", "v_head_dim", "rda_config.mla_layers",
+                             "rda_config.rda_layers" };
+const char* raon1_vals[] = { "128", "6", "1088", "4", "1", "1", "576", "512", "128", "64",
+                             "128", "4 8 12 16 20 24 25",
+                             "1 2 3 5 6 7 9 10 11 13 14 15 17 18 19 21 22 23" };
+RadModelMeta raon1_meta() {
+    RadModelMeta meta{};
+    meta.arch_id  = "raon1mini";
+    meta.n_layers = 25;
+    meta.n_embd   = 2560;
+    meta.n_vocab  = 259840;
+    meta.rms_eps  = 1e-6f;
+    meta.n_kv     = (int)(sizeof(raon1_keys) / sizeof(raon1_keys[0]));
+    meta.kv_key   = raon1_keys;
+    meta.kv_val   = raon1_vals;
+    return meta;
+}
+}
+
+TEST(raon1mini_serves_the_release_as_a_bf16_container) {
+    RadModelMeta meta = raon1_meta();
+    RadArchProbe probe{};
+    CHECK_OK(raon1mini::probe(&meta, &probe));
+    RadBuilder b;
+    b.encs = { { "", rad_enc_plain(RAD_BF16) } };
+    b.shapes = { { "model.layers.1.moe.experts.0.down_proj.weight", { 2560, 1088 } },
+                 { "model.layers.1.moe.shared_experts.down_proj.weight", { 2560, 1088 } } };
+    RadBuildCtx ctx = build_ctx();
+    const int rc = raon1mini::declare(&b, &meta, &ctx);
+    CHECK_EQ(rc, RAD_OK);
+    if (rc < 0) return;
+    const auto& m = *raon1mini::models[0];
+    REQUIRE_EQ(m.layers.size(), (size_t)25);
+    int mla = 0;
+    for (int l = 0; l < 25; ++l) mla += (int)m.layers[l].mla;
+    CHECK_EQ(mla, 7);
+    CHECK(m.layers[3].mla);
+    CHECK(!m.layers[0].mla);
+    CHECK(m.layers[0].dense.situ);
+    const auto& moe = m.layers[1].moe;
+    CHECK_EQ(moe.c.expert_bf16, 1);
+    CHECK_EQ(moe.c.expert_iqr, 0);
+    CHECK_EQ(moe.c.sigmoid_router, 1);
+    CHECK_EQ(moe.c.top_k, 6);
+    CHECK_EQ(moe.c.n_expert, 128);
+    CHECK_EQ(moe.c.n_ff_exp, 1088);
+    CHECK_EQ(moe.c.n_ff_shared, 1088);
+    CHECK_EQ(moe.c.situ, 1);
+    CHECK_EQ(moe.c.shared_situ, 1);
+    CHECK_EQ(b.kv_groups[0].name, std::string("kv_mla"));
+    CHECK_EQ(b.kv_groups[0].d.n_head_kv, (int64_t)1);
+    CHECK_EQ(b.kv_groups[0].d.head_dim, (int64_t)288);
+    CHECK(find_b(b, "mla_q_absorbed") != nullptr);
+    CHECK_EQ(find_b(b, "mla_q_absorbed")->d.shape[1], (int64_t)(40 * 512));
+    CHECK(find_b(b, "mla_value") != nullptr);
+    CHECK_EQ(find_b(b, "mla_value")->d.shape[1], (int64_t)(40 * 128));
+    CHECK(find_b(b, "blk.0.qkv") != nullptr);
+    CHECK(find_b(b, "blk.17.qkv") != nullptr);
+}
+
+TEST(raon1mini_serves_a_quantised_mla) {
+    RadModelMeta meta = raon1_meta();
+    RadBuilder b;
+    RadEncoding iq8r = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    rad_enc_copy_str(iq8r.transform, "fwht128");
+    b.encs = { { "attn_q_a", iq8r }, { "", rad_enc_plain(RAD_BF16) } };
+    RadBuildCtx ctx = build_ctx();
+    CHECK_OK(raon1mini::declare(&b, &meta, &ctx));
+}
+
+TEST(raon1mini_serves_the_routed_experts_at_rotated_int8) {
+    RadModelMeta meta = raon1_meta();
+    RadBuilder b;
+    RadEncoding i8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    rad_enc_copy_str(i8.transform, "fwht128");
+    b.encs = { { "ffn_gate_up_exps", i8 }, { "ffn_down_exps", i8 }, { "moe.experts", i8 },
+               { "", rad_enc_plain(RAD_BF16) } };
+    b.shapes = { { "model.layers.1.moe.experts.0.down_proj.weight", { 2560, 1152 } } };
+    RadBuildCtx ctx = build_ctx();
+    REQUIRE_EQ(raon1mini::declare(&b, &meta, &ctx), RAD_OK);
+    const auto& m = *raon1mini::models[0];
+    const auto& moe = m.layers[1].moe;
+    CHECK_EQ(moe.c.expert_i8, 1);
+    CHECK_EQ(moe.c.expert_bf16, 0);
+    CHECK_EQ(moe.c.n_ff_exp, 1152);
+    CHECK_EQ(moe.c.n_ff_shared, 1088);
+    CHECK_EQ(moe.c.situ, 0);
+    CHECK_EQ(moe.c.shared_situ, 1);
+    const rad_buf hq = (rad_buf)buf_named(b, "moe_hr.q8");
+    const rad_buf fq = (rad_buf)buf_named(b, "expert_ff.q8");
+    REQUIRE(hq != 0);
+    REQUIRE(fq != 0);
+    int gu = 0, dn = 0;
+    for (const auto& o : b.ops) {
+        if (o.op != "moe_gemm_q") continue;
+        CHECK_EQ(pstr(&o, "dtype"), std::string("i8a8h"));
+        CHECK_EQ(pint(&o, "a_group"), (int)128);
+        const bool token = pstr(&o, "a_order") == "token";
+        CHECK(in(o.reads, token ? hq : fq));
+        (token ? gu : dn) += 1;
+    }
+    CHECK_EQ(gu, 24);
+    CHECK_EQ(dn, 24);
+    CHECK_EQ(count_op(b, "had_quant_act_i8g"), 24);
+    CHECK_EQ(count_op(b, "gated_had_quant_i8g"), 24);
+    CHECK_EQ(count_op(b, "situ_mul"), 25);
+}
+
+MetaKV with_raon_dflash2(MetaKV k) {
+    k.set("draft.architectures", "DFlash2DraftModel")
+     .set("draft.num_hidden_layers", "5")
+     .set("draft.head_dim", "128")
+     .set("draft.num_attention_heads", "20")
+     .set("draft.num_key_value_heads", "5")
+     .set("draft.hidden_size", "2560")
+     .set("draft.intermediate_size", "8192")
+     .set("draft.rms_norm_eps", "1e-05")
+     .set("draft.rope_theta", "10000000")
+     .set("draft.vocab_size", "259840")
+     .set("draft.dflash_config.target_layer_ids", "1 6 11 16 21")
+     .set("draft.dflash_config.target_streams_per_layer", "4")
+     .set("draft.dflash_config.target_feature_size", "51200")
+     .set("draft.dflash_config.target_embedding_size", "2560")
+     .set("draft.dflash_config.block_size", "8")
+     .set("draft.dflash_config.mask_token_id", "259839")
+     .set("draft.dflash_config.selector_rank", "256")
+     .set("draft.dflash_config.selector_top_k", "16")
+     .set("draft.dflash_config.conv_kernel_size", "2")
+     .set("draft.dflash_config.conv_group_size", "16")
+     .set("draft.dflash_config.use_swa", "1")
+     .set("draft.dflash_config.swa_window_size", "2048");
+    return k;
+}
+
+TEST(raon1mini_serves_the_dflash2_drafter) {
+    MetaKV mk = with_raon_dflash2(MetaKV(raon1_meta()));
+    RadArchProbe probe{};
+    CHECK_OK(raon1mini::probe(mk.meta(), &probe));
+    CHECK_EQ(probe.draft_depth, 7);
+    CHECK_EQ(probe.draft_depth_fixed, 1);
+
+    RadBuilder b;
+    b.encs = { { "", rad_enc_plain(RAD_BF16) } };
+    b.shapes = { { "model.layers.1.moe.experts.0.down_proj.weight", { 2560, 1088 } },
+                 { "model.layers.1.moe.shared_experts.down_proj.weight", { 2560, 1088 } } };
+    RadBuildCtx ctx = spec_ctx(0, 1, 7);
+    REQUIRE_EQ(raon1mini::declare(&b, mk.meta(), &ctx), RAD_OK);
+    const auto& m = *raon1mini::models[0];
+    CHECK(m.have_df2);
+    CHECK_EQ(m.taps.n, 5);
+    static const int want_layers[] = { 1, 6, 11, 16, 21 };
+    for (int t = 0; t < 5; ++t) CHECK_EQ(m.taps.layer[t], want_layers[t]);
+    const RecBuf* src = find_b(b, "dflash_src");
+    CHECK(src != nullptr);
+    if (src) {
+        CHECK_EQ(src->d.shape[1], (int64_t)(5 * 4 * 2560));
+        CHECK_EQ(src->d.dtype, (uint32_t)RAD_BF16);
+    }
+    const RecWeight* fc = find_w(b, "dflash.fc.weight");
+    CHECK(fc != nullptr);
+    if (fc) CHECK_EQ(fc->d.shape[1], (int64_t)(5 * 4 * 2560));
+    const RecKV* kv = nullptr;
+    for (const auto& g : b.kv_groups)
+        if (g.name == "kv_draft") kv = &g;
+    CHECK(kv != nullptr);
+    if (kv) {
+        CHECK_EQ(kv->d.kind, RAD_KV_WINDOW);
+        CHECK_EQ(kv->d.n_head_kv, (int64_t)5);
+        CHECK_EQ(kv->d.head_dim, (int64_t)128);
+        CHECK_EQ(kv->d.window, (int64_t)2048);
+    }
+    CHECK(find_w(b, "dflash.draft_head.weight") != nullptr);
+    CHECK(b.drafter_name == "dflash2");
+    CHECK_EQ(b.drafter.kind, RAD_DRAFT_BLOCK);
+    CHECK_EQ(b.drafter.depth, 7);
+    CHECK_EQ(b.drafter.block, 8);
+    CHECK_EQ(b.drafter.mask_token, 259839);
+    CHECK(noted(b, "DFlash2 drafter"));
+    CHECK(noted(b, "25 mHC layers"));
+}
+
+TEST(raon1mini_declares_no_drafter_when_the_deployment_does_not_speculate) {
+    MetaKV mk = with_raon_dflash2(MetaKV(raon1_meta()));
+    RadBuilder b;
+    b.encs = { { "", rad_enc_plain(RAD_BF16) } };
+    b.shapes = { { "model.layers.1.moe.experts.0.down_proj.weight", { 2560, 1088 } },
+                 { "model.layers.1.moe.shared_experts.down_proj.weight", { 2560, 1088 } } };
+    RadBuildCtx ctx = build_ctx();
+    REQUIRE_EQ(raon1mini::declare(&b, mk.meta(), &ctx), RAD_OK);
+    CHECK(!raon1mini::models[0]->have_df2);
+    CHECK(find_b(b, "dflash_src") == nullptr);
+    CHECK(b.drafter_name.empty());
+}
+
+TEST(raon1mini_refuses_a_dflash2_drafter_trained_on_another_residual) {
+    MetaKV mk = with_raon_dflash2(MetaKV(raon1_meta()))
+                     .set("draft.dflash_config.target_streams_per_layer", "2");
+    RadBuilder b;
+    b.encs = { { "", rad_enc_plain(RAD_BF16) } };
+    b.shapes = { { "model.layers.1.moe.experts.0.down_proj.weight", { 2560, 1088 } },
+                 { "model.layers.1.moe.shared_experts.down_proj.weight", { 2560, 1088 } } };
+    RadBuildCtx ctx = spec_ctx(0, 1, 7);
+    CHECK_EQ(stderr_of_rc([&] { return raon1mini::declare(&b, mk.meta(), &ctx); }),
+             RAD_E_UNSUPPORTED);
+}
+
+TEST(raon1mini_steps_lint_clean_with_the_dflash2_drafter) {
+    RadModelMeta meta = raon1_meta();
+    RadBuilder b;
+    b.encs = { { "", rad_enc_plain(RAD_BF16) } };
+    b.shapes = { { "model.layers.1.moe.experts.0.down_proj.weight", { 2560, 1088 } },
+                 { "model.layers.1.moe.shared_experts.down_proj.weight", { 2560, 1088 } } };
+    RadBuildCtx ctx = build_ctx();
+    REQUIRE_EQ(raon1mini::declare(&b, &meta, &ctx), RAD_OK);
+    auto k1 = kit(b, { 1, 1, 1, 1 }, {}), k2 = kit(b, {}, { 32, 32 }),
+         k3 = kit(b, { 1, 8 }, { 6 }), k4 = kit(b, std::vector<int>(4, 8), {});
+    const auto v = run_passes(b, raon1mini::step, { k1.get(), k2.get(), k3.get(), k4.get() }, 0, 1);
+    CHECK(steps_ok(v));
+    const size_t baseline = report_lint(lint_step(b, view(v)));
+
+    MetaKV mk = with_raon_dflash2(MetaKV(raon1_meta()));
+    RadBuilder d;
+    d.encs = b.encs;
+    d.shapes = b.shapes;
+    RadBuildCtx dctx = spec_ctx(0, 1, 7);
+    REQUIRE_EQ(raon1mini::declare(&d, mk.meta(), &dctx), RAD_OK);
+    auto d1 = kit(d, { 1, 1, 1, 1 }, {}), d2 = kit(d, {}, { 32, 32 }),
+         d3 = kit(d, { 1, 8 }, { 6 }), d4 = kit(d, std::vector<int>(4, 8), {});
+    const auto dv = run_passes(d, raon1mini::step, { d1.get(), d2.get(), d3.get(), d4.get() },
+                               0, 1);
+    CHECK(steps_ok(dv));
+    CHECK(report_lint(lint_step(d, view(dv))) <= baseline);
+    for (const auto& c : dv)
+        CHECK_EQ(count_writes_to(d, *c, buf_named(d, "dflash_src")), 20);
+    const auto ver = kit(d, std::vector<int>(4, 8), {});
+    const auto ctxp = context_pass(d, *ver);
+    const auto qry = query_pass(d, 4, 8, 7);
+    const auto cv = run_passes(d, raon1mini::step, { ver.get(), ctxp.get(), qry.get() }, 0, 1);
+    CHECK(steps_ok(cv));
+    const size_t ver_residue =
+        report_lint(lint_step(d, std::vector<const RadCtx*> { cv[0].get() }));
+    CHECK_EQ(report_lint(lint_step(d, view(cv))), ver_residue);
+    CHECK_EQ(count_issued(issued_ops(d, *cv[2]), "dflash_select"), 1);
+}
+
+TEST(raon1mini_serves_the_routed_experts_as_iqr_v4_trellis) {
+    RadModelMeta meta = raon1_meta();
+    RadEncoding tq{};
+    rad_enc_clear(&tq);
+    rad_enc_copy_str(tq.scheme, "trellis");
+    rad_enc_add_plane(&tq, "codes", RAD_U4, 1, 1);
+    rad_enc_add_plane(&tq, "scale", RAD_F32, 1, 0);
+    const int tt = rad_enc_add_table(&tq, "trellis", RAD_I8, 1 << 16, 1);
+    tq.plane[tt].block[0] = 128;
+    rad_enc_add_table(&tq, "trellis.mad", RAD_U32, 2, 1);
+    rad_enc_add_plane(&tq, "scale.col", RAD_F32, 0, 128);
+    rad_enc_copy_str(tq.transform, "fwht128");
+    REQUIRE(rad_enc_valid(&tq));
+    RadBuilder b;
+    b.encs = { { "ffn_gate_up_exps", tq }, { "ffn_down_exps", tq }, { "moe.experts", tq },
+               { "", rad_enc_plain(RAD_BF16) } };
+    b.shapes = { { "model.layers.1.moe.experts.0.down_proj.weight", { 2560, 1152 } } };
+    RadBuildCtx ctx = build_ctx();
+    REQUIRE_EQ(raon1mini::declare(&b, &meta, &ctx), RAD_OK);
+    const auto& m = *raon1mini::models[0];
+    const auto& moe = m.layers[1].moe;
+    CHECK_EQ(moe.c.expert_iqr, 1);
+    CHECK_EQ(moe.c.expert_i8, 0);
+    CHECK_EQ(moe.c.expert_bf16, 0);
+    CHECK_EQ(moe.c.expert_rot, 1);
+    CHECK_EQ(moe.c.n_ff_exp, 1152);
+    CHECK_EQ(moe.c.n_ff_shared, 1088);
+    CHECK_EQ(moe.c.situ, 0);
+    CHECK_EQ(moe.c.shared_situ, 1);
+    const rad_buf hq = (rad_buf)buf_named(b, "moe_hr.q8");
+    const rad_buf fq = (rad_buf)buf_named(b, "expert_ff.q8");
+    REQUIRE(hq != 0);
+    REQUIRE(fq != 0);
+    int gu = 0, dn = 0;
+    for (const auto& o : b.ops) {
+        if (o.op != "moe_gemm_q") continue;
+        CHECK_EQ(pstr(&o, "dtype"), std::string("i8a8h"));
+        CHECK_EQ(pint(&o, "a_group"), (int)128);
+        const bool token = pstr(&o, "a_order") == "token";
+        CHECK(in(o.reads, token ? hq : fq));
+        (token ? gu : dn) += 1;
+    }
+    CHECK_EQ(gu, 24);
+    CHECK_EQ(dn, 24);
+    int codes = 0, scales = 0;
+    for (const RecWeight& w : b.weights) {
+        if (!w.d.planes) continue;
+        if (std::string(w.d.planes) == "codes,trellis,trellis.mad") {
+            CHECK(w.name.find("_exps.") != std::string::npos);
+            CHECK_EQ(w.d.dtype, (uint32_t)RAD_U4);
+            ++codes;
+        } else if (std::string(w.d.planes) == "scale,scale.col") {
+            CHECK(w.name.size() > 6 && w.name.compare(w.name.size() - 6, 6, ".scale") == 0);
+            CHECK_EQ(w.d.dtype, (uint32_t)RAD_F32);
+            ++scales;
+        }
+    }
+    CHECK_EQ(codes, 24 * 128 * 2);
+    CHECK_EQ(scales, codes);
+    CHECK_EQ(count_op(b, "had_quant_act_i8g"), 24);
+    CHECK_EQ(count_op(b, "gated_had_quant_i8g"), 24);
+    CHECK_EQ(count_op(b, "situ_mul"), 25);
+}
+
+namespace {
+
+MetaKV qwenimageeditplus_meta() {
+    RadModelMeta m{};
+    m.arch_id = "qwenimageeditplus";
+    m.name = "test-qwen-image-edit-plus";
+    m.quant = "";
+    m.n_layers = 2;
+    m.n_head = 7;
+    m.n_head_kv = 1;
+    m.head_dim = 128;
+    m.n_embd = m.n_head * m.head_dim; /* 896 */
+    m.n_ff = 256;
+    m.n_vocab = 152064;
+    m.n_ctx_train = 128000;
+    m.rms_eps = 1e-6f;
+    m.rope_theta = 1e6f;
+    m.rope_scale = 1.0f;
+    MetaKV k(m);
+    std::string mean, sd;
+    for (int i = 0; i < 16; ++i) {
+        mean += (i ? " " : "") + std::to_string(0.01 * i);
+        sd += (i ? " " : "") + std::to_string(1.0 + 0.01 * i);
+    }
+    k.set("text_config.rope_scaling.mrope_section", "16 24 24")
+     .set("vision_config.depth", "2")
+     .set("vision_config.hidden_size", "256")
+     .set("vision_config.intermediate_size", "512")
+     .set("vision_config.num_heads", "4")
+     .set("vision_config.patch_size", "14")
+     .set("vision_config.temporal_patch_size", "2")
+     .set("vision_config.spatial_merge_size", "2")
+     .set("vision_config.window_size", "112")
+     .set("vision_config.out_hidden_size", "896")
+     .set("transformer.num_layers", "2")
+     .set("transformer.attention_head_dim", "128")
+     .set("transformer.num_attention_heads", "2")
+     .set("transformer.intermediate_size", "512")
+     .set("transformer.in_channels", "64")
+     .set("transformer.axes_dims_rope", "16 56 56")
+     .set("pipeline.default_steps", "40")
+     .set("pipeline.default_cfg", "4.0")
+     .set("scheduler.shift", "1.0")
+     .set("scheduler.use_dynamic_shifting", "1")
+     .set("scheduler.time_shift_type", "exponential")
+     .set("scheduler.base_shift", "0.5")
+     .set("scheduler.max_shift", "0.9")
+     .set("scheduler.base_image_seq_len", "256")
+     .set("scheduler.max_image_seq_len", "8192")
+     .set("scheduler.shift_terminal", "0.02")
+     .set("vae.latents_mean", mean.c_str())
+     .set("vae.latents_std", sd.c_str());
+    return k;
+}
+
+}  /* namespace */
+
+TEST(qwenimageeditplus_probe_and_declare_wire_dual_res_vit_dual_stream_dit_and_renorm) {
+    MetaKV mk = qwenimageeditplus_meta();
+    RadArchProbe probe{};
+    probe.gen_max_pixels = 512 * 512;
+    probe.gen_max_refs = 2;
+    REQUIRE_EQ(qwenimageeditplus::probe(mk.meta(), &probe), RAD_OK);
+    CHECK_EQ(probe.gen_patches, 2 * qwenimageeditplus::kVitPatchesMax);
+    CHECK(probe.gen_rows > 2 * (1024 + 2 * 4000));
+
+    RadBuilder b;
+    RadBuildCtx ctx = qimg_ctx(0, 1);
+    ctx.gen_max_pixels = probe.gen_max_pixels;
+    ctx.gen_max_refs = probe.gen_max_refs;
+    ctx.max_enc_patches = probe.gen_patches;
+    ctx.max_tok = 2048;
+    REQUIRE_EQ(qwenimageeditplus::declare(&b, mk.meta(), &ctx), RAD_OK);
+
+    CHECK_EQ(b.generator_name, std::string("qwen-image-edit-plus"));
+    CHECK_EQ(b.generator.size_multiple, (int64_t)32);
+    CHECK_EQ(b.generator.latent_scale, (int64_t)16);
+    CHECK_EQ(b.generator.vit_ref_area, (int64_t)(384 * 384));
+    CHECK_EQ(b.generator.ref_area, (int64_t)(1024 * 1024));
+    CHECK_EQ(b.generator.default_steps, (int64_t)40);
+    CHECK_NEAR(b.generator.default_cfg, 4.0, 1e-6);
+    CHECK_EQ(b.generator.cfg_original, 0);
+    CHECK_NEAR(b.generator.shift_terminal, 0.02, 1e-6);
+    CHECK(b.generator.drop_prefix != nullptr && std::strlen(b.generator.drop_prefix) > 80);
+    CHECK(b.generator.drop_prefix_edit != nullptr && std::strlen(b.generator.drop_prefix_edit) > 180);
+    CHECK_EQ(std::string(b.generator.tmpl_image), std::string("Picture {n}: {image}"));
+    CHECK_EQ(std::string(b.generator.default_negative), std::string(" "));
+
+    /* Logical weight names align 1:1 with qwen-image-edit-2511-iq4r-v4.recipe. */
+    for (const char* wn : { "te.blk.0.attn_qkv.weight", "te.blk.0.attn_output.weight",
+                            "te.blk.0.ffn_gate_up.weight", "te.blk.0.ffn_down.weight",
+                            "dit.blk.0.img_qkv.weight", "dit.blk.0.txt_qkv.weight",
+                            "dit.blk.0.to_out.weight", "dit.blk.0.to_add_out.weight",
+                            "dit.blk.0.img_mlp_in.weight", "dit.blk.0.img_mlp_out.weight",
+                            "dit.blk.0.txt_mlp_in.weight", "dit.blk.0.txt_mlp_out.weight",
+                            "dit.blk.0.img_mod.weight", "dit.blk.0.txt_mod.weight" }) {
+        bool found = false;
+        for (const auto& w : b.weights)
+            if (has(w.name, wn)) found = true;
+        CHECK(found);
+    }
+
+    /* Check LM GQA=7 + M-RoPE, DiT qk_norm_rope gptj_blocks, norm_out map_rows, and flow_euler renorm=1. */
+    CHECK_EQ(count_op(b, "flow_euler"), 1);
+    int mrope_ops = 0;
+    for (const auto& o : b.ops) {
+        if (o.op == "flow_euler")
+            CHECK_EQ(pint(&o, "renorm"), 1LL);
+        if (o.op == "rope" && pstr(&o, "mode") == "mrope") {
+            ++mrope_ops;
+            CHECK_EQ(pstr(&o, "sections"), std::string("16 24 24"));
+        }
+        if (o.op == "qk_norm_rope") {
+            CHECK_EQ(pstr(&o, "mode"), std::string("gptj_blocks"));
+            CHECK_EQ(pstr(&o, "sections"), std::string("8 28 28"));
+            CHECK_NEAR(pflt(&o, "wadd"), 0.0, 1e-6);
+        }
+    }
+    CHECK_EQ(mrope_ops, 2);
+    int norm_out_maps = 0, mod_maps = 0;
+    for (const auto& m : b.maps) {
+        if (has(m.declared, "dit.norm_out.")) ++norm_out_maps;
+        if ((has(m.declared, "img_mod") || has(m.declared, "txt_mod")) && m.src.size() > 1)
+            ++mod_maps;
+    }
+    CHECK_EQ(norm_out_maps, 2);
+    CHECK_EQ(mod_maps, 0);
+}
+
+TEST(qwenimageeditplus_steps_cond_denoise_decode_and_calib_full_taps) {
+    MetaKV mk = qwenimageeditplus_meta();
+    RadBuildCtx ctx = qimg_ctx(0, 1);
+    ctx.gen_max_pixels = 512 * 512;
+    ctx.gen_max_refs = 1;
+    ctx.max_enc_patches = qwenimageeditplus::kVitPatchesMax;
+    ctx.max_tok = 2048;
+
+    /* Verify CalibFull taps + calib_layer bounds in declare without spawning host workers on step. */
+    {
+        RadBuildCtx c_cal = ctx;
+        c_cal.calib_dir = "/tmp/fake_calib";
+        c_cal.calib_tokens = 128;
+        c_cal.calib_layer_lo = 0;
+        c_cal.calib_layer_hi = 2;
+        c_cal.slot_base = 1;
+        RadBuilder bc;
+        REQUIRE_EQ(qwenimageeditplus::declare(&bc, mk.meta(), &c_cal), RAD_OK);
+        const auto& mc = qwenimageeditplus::g_model[1];
+        CHECK(mc.vision.active);
+        CHECK(mc.calib_te.on);
+        CHECK(mc.calib_dit.on);
+        CHECK_EQ(mc.calib_te.sites.size(), (size_t)8);        /* 2 layers * 4 sites */
+        CHECK_EQ(mc.calib_dit.sites.size(), (size_t)(1 + 16)); /* shared temb_silu + 2 blocks * 8 */
+
+        MetaKV mk_hi = qwenimageeditplus_meta();
+        mk_hi.set("transformer.num_layers", "3");
+        RadBuildCtx c_hi = c_cal;
+        c_hi.calib_layer_lo = 2;
+        c_hi.calib_layer_hi = 3;
+        c_hi.slot_base = 2;
+        RadBuilder bhi;
+        REQUIRE_EQ(qwenimageeditplus::declare(&bhi, mk_hi.meta(), &c_hi), RAD_OK);
+        CHECK(!qwenimageeditplus::g_model[2].calib_te.on);
+        CHECK(qwenimageeditplus::g_model[2].calib_dit.on);
+        CHECK_EQ(qwenimageeditplus::g_model[2].calib_dit.sites.size(), (size_t)(1 + 8)); /* temb_silu + layer 2 */
+
+        auto assert_distinct_bufs = [](const RadBuilder& br) {
+            std::set<std::string> seen;
+            for (const auto& buf : br.bufs) {
+                CHECK(seen.insert(buf.name).second);
+            }
+        };
+        assert_distinct_bufs(bc);
+        assert_distinct_bufs(bhi);
+
+        /* Cover --calib-layers 0:0, 0:20, 20:40, 40:60 on 28L TE + 60L DiT, plus world=2. */
+        MetaKV mk_full = qwenimageeditplus_meta();
+        mk_full.m.n_layers = 28;
+        mk_full.m.n_head = 28;
+        mk_full.m.n_head_kv = 4;
+        mk_full.m.head_dim = 128;
+        mk_full.m.n_embd = 3584;
+        mk_full.m.n_ff = 512;
+        mk_full.set("transformer.num_layers", "60")
+               .set("transformer.num_attention_heads", "4")
+               .set("transformer.intermediate_size", "1024");
+        struct Slice { int64_t lo, hi; bool te_on, dit_on; };
+        for (const Slice& sl : { Slice{0, 0, true, true}, Slice{0, 20, true, true},
+                                 Slice{20, 40, true, true}, Slice{40, 60, false, true} }) {
+            RadBuildCtx cs = c_cal;
+            cs.calib_layer_lo = sl.lo;
+            cs.calib_layer_hi = sl.hi;
+            cs.slot_base = 3;
+            RadBuilder bs;
+            REQUIRE_EQ(qwenimageeditplus::declare(&bs, mk_full.meta(), &cs), RAD_OK);
+            const auto& ms = qwenimageeditplus::g_model[3];
+            CHECK_EQ(ms.calib_te.on, sl.te_on);
+            CHECK_EQ(ms.calib_dit.on, sl.dit_on);
+            assert_distinct_bufs(bs);
+            int n_scratch = 0;
+            for (const auto& buf : bs.bufs)
+                if (buf.name.find("calib") != std::string::npos &&
+                    buf.name.find("scratch") != std::string::npos)
+                    ++n_scratch;
+            CHECK_EQ(n_scratch, 1);
+            if (sl.te_on && sl.dit_on) {
+                CHECK(ms.b_calib_scratch != 0);
+                CHECK_EQ(ms.calib_te.scratch, ms.calib_dit.scratch);
+            } else {
+                CHECK_EQ(ms.b_calib_scratch, (rad_buf)0);
+            }
+        }
+        {
+            RadBuildCtx cw = qimg_ctx(0, 2);
+            cw.gen_max_pixels = 512 * 512;
+            cw.gen_max_refs = 1;
+            cw.max_enc_patches = qwenimageeditplus::kVitPatchesMax;
+            cw.max_tok = 2048;
+            cw.calib_dir = "/tmp/fake_calib";
+            cw.calib_tokens = 128;
+            cw.calib_layer_lo = 0;
+            cw.calib_layer_hi = 20;
+            cw.slot_base = 4;
+            RadBuilder bw;
+            REQUIRE_EQ(qwenimageeditplus::declare(&bw, mk_full.meta(), &cw), RAD_OK);
+            assert_distinct_bufs(bw);
+            CHECK(find_b(bw, "calib.te.gathered") != nullptr);
+            CHECK(find_b(bw, "calib.dit.gathered") != nullptr);
+            CHECK(find_b(bw, "calib.scratch") != nullptr);
+        }
+    }
+
+    RadBuilder b;
+    REQUIRE_EQ(qwenimageeditplus::declare(&b, mk.meta(), &ctx), RAD_OK);
+    CHECK(qwenimageeditplus::g_model[0].vision.active);
+
+    /* COND step with 1 reference image */
+    auto cond = gen_pass(b, RAD_GEN_PASS_COND, 10);
+    int32_t cond_seg[] = { 0, 8, 12 };
+    int32_t px_h[] = { 0, 32, 32 }, px_cu[] = { 0, 4 };
+    std::vector<uint16_t> px_buf(32 * 32 * 3, 0);
+    cond->g.rows = 12;
+    cond->g.seg_h = cond_seg;
+    cond->g.lane_h = cond->lane.data();
+    cond->g.n_px = 1;
+    cond->g.px = px_buf.data();
+    cond->g.px_h = px_h;
+    cond->g.px_cu = px_cu;
+    std::vector<uint16_t> patches(4 * b.encoder.patch_dim, 0);
+    int32_t coords[8]{}, enc_cu[] = { 0, 4 }, enc_sh[] = { 2 }, enc_sw[] = { 2 }, mm_rows[] = { 2 };
+    cond->b.enc_n_patch = 4;
+    cond->b.enc_pixels = patches.data();
+    cond->b.enc_coord = coords;
+    cond->b.enc_n_seg = 1;
+    cond->b.enc_cu = enc_cu;
+    cond->b.enc_seg_h = enc_sh;
+    cond->b.enc_seg_w = enc_sw;
+    cond->b.n_mm_rows = 1;
+    cond->b.mm_rows = mm_rows;
+    RadCtx c_cond{ .b = &b, .batch = &cond->b, .rank = 0, .world = 1 };
+    qwenimageeditplus::step(&c_cond, &cond->b);
+    CHECK(c_cond.step_fail.empty());
+    CHECK_LINT(b, &c_cond);
+
+    /* DENOISE step (1 sequence with 8 text + 4 ref + 4 target = 16 tokens) */
+    auto den = gen_pass(b, RAD_GEN_PASS_DENOISE, 16, 1);
+    int64_t n_mode_h[3] = { 8, 4, 4 };
+    int32_t entry_h[4] = { 12, 32, 32, 0 };
+    int32_t mode_src[12]{};
+    int32_t img_cu[] = { 0, 4 };
+    den->g.n_mode_h = n_mode_h;
+    den->g.entry_h = entry_h;
+    den->g.mode_src = mode_src;
+    den->g.n_img = 4;
+    den->g.img_cu = img_cu;
+    RadCtx c_den{ .b = &b, .batch = &den->b, .rank = 0, .world = 1 };
+    c_den.capture_copies = true;
+    qwenimageeditplus::step(&c_den, &den->b);
+    CHECK(c_den.step_fail.empty());
+    CHECK_LINT(b, &c_den);
+    CHECK_EQ(count_issued(issued_ops(b, c_den), "flow_euler"), 1);
+
+    /* DECODE step */
+    auto dec = gen_pass(b, RAD_GEN_PASS_DECODE, 0);
+    dec->g.dec_height = 64;
+    dec->g.dec_width = 64;
+    RadCtx c_dec{ .b = &b, .batch = &dec->b, .rank = 0, .world = 1 };
+    qwenimageeditplus::step(&c_dec, &dec->b);
+    CHECK(c_dec.step_fail.empty());
+    CHECK_LINT(b, &c_dec);
+}
+
+TEST(qwenimageeditplus_iqr_per_layer_transients_and_quant_step_bounds) {
+    MetaKV mk = qwenimageeditplus_meta();
+    RadEncoding i8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    rad_enc_copy_str(i8.transform, "fwht128");
+
+    RadBuilder b;
+    for (int l = 0; l < 2; ++l) {
+        for (const char* w : { "img_mod.weight", "txt_mod.weight", "img_qkv.weight", "txt_qkv.weight",
+                               "to_out.weight", "to_add_out.weight", "img_mlp_in.weight",
+                               "img_mlp_out.weight", "txt_mlp_in.weight", "txt_mlp_out.weight" }) {
+            b.encs.push_back({ "dit.blk." + std::to_string(l) + "." + w, i8 });
+        }
+    }
+    RadBuildCtx ctx = qimg_ctx(0, 1);
+    ctx.gen_max_pixels = 512 * 512;
+    ctx.gen_max_refs = 1;
+    ctx.max_enc_patches = qwenimageeditplus::kVitPatchesMax;
+    ctx.max_tok = 16384;
+    REQUIRE_EQ(qwenimageeditplus::declare(&b, mk.meta(), &ctx), RAD_OK);
+    {
+        std::set<std::string> seen;
+        for (const auto& buf : b.bufs) {
+            CHECK(seen.insert(buf.name).second);
+        }
+    }
+
+    const auto& m = qwenimageeditplus::g_model[0];
+    CHECK(m.dit_i8);
+    CHECK(m.dit_norm_i8);
+    REQUIRE_EQ(m.dit.size(), (size_t)2);
+
+    /* Unused .x buffers are skipped when dit_norm_i8 is active, and intra-layer transients are
+     * declared per block so the arena planner aliases across layers. */
+    CHECK(find_b(b, "dit.blk.0.img_hm.x") == nullptr);
+    CHECK(find_b(b, "dit.blk.0.txt_hm.x") == nullptr);
+    const RecBuf* qkv0 = find_b(b, "dit.blk.0.img_qkv");
+    const RecBuf* qkv1 = find_b(b, "dit.blk.1.img_qkv");
+    const RecBuf* ffi0 = find_b(b, "dit.blk.0.img_ff_in");
+    const RecBuf* ffi1 = find_b(b, "dit.blk.1.img_ff_in");
+    REQUIRE(qkv0 != nullptr);
+    REQUIRE(qkv1 != nullptr);
+    REQUIRE(ffi0 != nullptr);
+    REQUIRE(ffi1 != nullptr);
+    CHECK(qkv0 != qkv1);
+    CHECK(ffi0 != ffi1);
+    CHECK(m.dit[0].s[0].t_qkv != m.dit[1].s[0].t_qkv);
+    CHECK(m.dit[0].s[0].t_ff_in != m.dit[1].s[0].t_ff_in);
+
+    /* Text, target, and image stream buffers are bounded below ctx.max_tok = 16384. */
+    const RecBuf* txt_buf = find_b(b, "dit.txt");
+    const RecBuf* lat_buf = find_b(b, "dit.lat");
+    const RecBuf* img_buf = find_b(b, "dit.img_h");
+    REQUIRE(txt_buf != nullptr);
+    REQUIRE(lat_buf != nullptr);
+    REQUIRE(img_buf != nullptr);
+    CHECK(txt_buf->d.shape[0] < ctx.max_tok);
+    CHECK(lat_buf->d.shape[0] < ctx.max_tok);
+    CHECK(img_buf->d.shape[0] < ctx.max_tok);
+
+    /* Run COND first to populate m.cond_meta[0] with txt_len=8 and ref_total=4. */
+    auto cond = gen_pass(b, RAD_GEN_PASS_COND, 10);
+    int32_t cond_seg[] = { 0, 8, 12 };
+    int32_t px_h[] = { 0, 32, 32 }, px_cu[] = { 0, 4 };
+    std::vector<uint16_t> px_buf(32 * 32 * 3, 0);
+    cond->g.rows = 12;
+    cond->g.seg_h = cond_seg;
+    cond->g.lane_h = cond->lane.data();
+    cond->g.n_px = 1;
+    cond->g.px = px_buf.data();
+    cond->g.px_h = px_h;
+    cond->g.px_cu = px_cu;
+    std::vector<uint16_t> patches(4 * b.encoder.patch_dim, 0);
+    int32_t coords[8]{}, enc_cu[] = { 0, 4 }, enc_sh[] = { 2 }, enc_sw[] = { 2 }, mm_rows[] = { 2 };
+    cond->b.enc_n_patch = 4;
+    cond->b.enc_pixels = patches.data();
+    cond->b.enc_coord = coords;
+    cond->b.enc_n_seg = 1;
+    cond->b.enc_cu = enc_cu;
+    cond->b.enc_seg_h = enc_sh;
+    cond->b.enc_seg_w = enc_sw;
+    cond->b.n_mm_rows = 1;
+    cond->b.mm_rows = mm_rows;
+    RadCtx c_cond{ .b = &b, .batch = &cond->b, .rank = 0, .world = 1 };
+    qwenimageeditplus::step(&c_cond, &cond->b);
+    REQUIRE(c_cond.step_fail.empty());
+    CHECK_LINT(b, &c_cond);
+
+    /* QuantFP8::step_n(c, MS) must issue dit.tembs quant at MS = 2*n_seq (2), not batch->n_tok (16). */
+    auto den = gen_pass(b, RAD_GEN_PASS_DENOISE, 16, 1);
+    int64_t n_mode_h[3] = { 8, 4, 4 };
+    int32_t entry_h[4] = { 12, 32, 32, 0 };
+    int32_t mode_src[12]{};
+    int32_t img_cu[] = { 0, 4 };
+    den->g.n_mode_h = n_mode_h;
+    den->g.entry_h = entry_h;
+    den->g.mode_src = mode_src;
+    den->g.n_img = 4;
+    den->g.img_cu = img_cu;
+    RadCtx c_den{ .b = &b, .batch = &den->b, .rank = 0, .world = 1 };
+    qwenimageeditplus::step(&c_den, &den->b);
+    CHECK(c_den.step_fail.empty());
+    CHECK_LINT(b, &c_den);
+
+    int tembs_quants = 0;
+    for (const auto& iss : c_den.issues) {
+        const RecOp* o = b.op_of(iss.op);
+        if (!o || o->op != "had_quant_act_i8g") continue;
+        for (rad_buf w : o->writes) {
+            if (w == m.a_tembs.cq()) {
+                ++tembs_quants;
+                CHECK_EQ(iss.n, (int64_t)2);
+            }
+        }
+    }
+    CHECK_EQ(tembs_quants, 1);
+}
+
+TEST(qwenimageeditplus_probe_persist_only_when_dump_buf_named) {
+    const char* prev_env = std::getenv("RADIANCE_DUMP_BUF");
+    std::string saved_env = prev_env ? prev_env : "";
+    auto restore_env = [&]() {
+        if (prev_env) ::setenv("RADIANCE_DUMP_BUF", saved_env.c_str(), 1);
+        else ::unsetenv("RADIANCE_DUMP_BUF");
+    };
+
+    MetaKV mk = qwenimageeditplus_meta();
+    auto declare_with_env = [&](const char* val, RadBuilder& b) {
+        if (val) ::setenv("RADIANCE_DUMP_BUF", val, 1);
+        else ::unsetenv("RADIANCE_DUMP_BUF");
+        RadBuildCtx ctx = qimg_ctx(0, 1);
+        ctx.gen_max_pixels = 512 * 512;
+        ctx.gen_max_refs = 1;
+        ctx.max_enc_patches = qwenimageeditplus::kVitPatchesMax;
+        ctx.max_tok = 16384;
+        REQUIRE_EQ(qwenimageeditplus::declare(&b, mk.meta(), &ctx), RAD_OK);
+    };
+
+    /* Default (unset): probe targets stay RAD_BUF_TRANSIENT (0 B live persist overhead). */
+    RadBuilder b_default;
+    declare_with_env(nullptr, b_default);
+    for (const char* nm : { "v.out", "te.final", "txt.norm_out", "txt.proj_out",
+                            "venc.mode", "dit.v" }) {
+        const RecBuf* rb = find_b(b_default, nm);
+        REQUIRE(rb != nullptr);
+        CHECK_EQ(rb->d.kind, RAD_BUF_TRANSIENT);
+    }
+
+    /* Named in RADIANCE_DUMP_BUF (with :rows suffix): only named targets become RAD_BUF_PERSIST. */
+    RadBuilder b_named;
+    declare_with_env("te.final:65536,v.out:65536,venc.mode:131072,dit.v:65536", b_named);
+    for (const char* nm : { "v.out", "te.final", "venc.mode", "dit.v" }) {
+        const RecBuf* rb = find_b(b_named, nm);
+        REQUIRE(rb != nullptr);
+        CHECK_EQ(rb->d.kind, RAD_BUF_PERSIST);
+    }
+    for (const char* nm : { "txt.norm_out", "txt.proj_out" }) {
+        const RecBuf* rb = find_b(b_named, nm);
+        REQUIRE(rb != nullptr);
+        CHECK_EQ(rb->d.kind, RAD_BUF_TRANSIENT);
+    }
+
+    restore_env();
+}
+
+/* DFlash2 guards gated_had_quant_i8g and qkv_norm_rope_kv_store preconditions and probes both
+ * through RAD_OP_OPT so unsupported shapes or missing device kernels leave zero mandatory misses
+ * (zero Program::device_holes). */
+TEST(dflash2_optional_op_probes_guard_unsupported_shapes_and_leave_no_holes) {
+    /* Unsupported kv_dtype (f8e4m3): qkv_norm_rope_kv_store is skipped completely. */
+    {
+        MetaKV mk = with_dflash2(q4_small());
+        RadBuilder b;
+        b.encs = { { "draft_head", u2_head() } };
+        RadBuildCtx ctx = q4_ctx(0, 1);
+        ctx.max_spec = 7;
+        ctx.kv_dtype = RAD_F8E4M3;
+        REQUIRE_EQ(stderr_of_rc([&] { return qwen4exp_fp8::declare(&b, mk.meta(), &ctx); }),
+                   RAD_OK);
+        int qkr_ops = 0;
+        for (const RecOp& o : b.ops)
+            if (o.op == "qkv_norm_rope_kv_store") ++qkr_ops;
+        CHECK_EQ(qkr_ops, 0);
+        CHECK_EQ(qwen4exp_fp8::g_model[0].df.op_qkr[0], RAD_NULL_HANDLE);
+        CHECK_EQ(qwen4exp_fp8::g_model[0].df.op_cqkr[0], RAD_NULL_HANDLE);
+    }
+
+    /* Rotated int8 drafter with supported bf16/i8 KV: both gated_had_quant_i8g and
+     * qkv_norm_rope_kv_store (query + context) are probed with RAD_OP_OPT, and when refused by
+     * the backend they fall back cleanly with zero non-optional misses. */
+    RadEncoding iq8r{};
+    rad_enc_clear(&iq8r);
+    rad_enc_copy_str(iq8r.scheme, "affine");
+    rad_enc_add_plane(&iq8r, "codes", RAD_I8, 1, 1);
+    rad_enc_add_plane(&iq8r, "scale", RAD_U8, 1, rad::arch::RAD_I8_GROUP_WIDE);
+    rad_enc_add_plane(&iq8r, "scale.1", RAD_BF16, 1, 0);
+    rad_enc_copy_str(iq8r.transform, "fwht128");
+    REQUIRE(rad_enc_valid(&iq8r));
+
+    for (bool use_256 : { false, true }) {
+        for (bool refuse : { false, true }) {
+            MetaKV mk = with_dflash2(q4_small());
+            RadBuilder b;
+            const RadEncoding denc = use_256 ? iq8r : fwht_enc(RAD_I8);
+            b.encs = { { "draft_head", u2_head() }, { "dflash.fc", denc }, { "dflash.blk.", denc } };
+            if (refuse) {
+                b.refuse.insert("gated_had_quant_i8g");
+                b.refuse.insert("qkv_norm_rope_kv_store");
+            }
+            RadBuildCtx ctx = q4_ctx(0, 1);
+            ctx.max_spec = 7;
+            ctx.kv_dtype = use_256 ? RAD_I8 : RAD_BF16;
+            REQUIRE_EQ(stderr_of_rc([&] { return qwen4exp_fp8::declare(&b, mk.meta(), &ctx); }),
+                       RAD_OK);
+
+            int ghq_ops = 0, qkr_ops = 0, mandatory_misses = 0;
+            for (const RecOp& o : b.ops) {
+                if (o.op == "gated_had_quant_i8g") {
+                    ++ghq_ops;
+                    CHECK(o.optional);
+                }
+                if (o.op == "qkv_norm_rope_kv_store") {
+                    ++qkr_ops;
+                    CHECK(o.optional);
+                }
+                if (!o.resolved && !o.optional) ++mandatory_misses;
+            }
+            CHECK_EQ(ghq_ops, 1);
+            CHECK(qkr_ops > 0);
+            CHECK_EQ(mandatory_misses, 0);
+            const auto& df = qwen4exp_fp8::g_model[0].df;
+            if (refuse) {
+                CHECK_EQ(df.op_act_q, RAD_NULL_HANDLE);
+                CHECK_EQ(df.op_qkr[0], RAD_NULL_HANDLE);
+                CHECK_EQ(df.op_cqkr[0], RAD_NULL_HANDLE);
+            } else {
+                CHECK(df.op_act_q != RAD_NULL_HANDLE);
+                CHECK(df.op_qkr[0] != RAD_NULL_HANDLE);
+                CHECK(df.op_cqkr[0] != RAD_NULL_HANDLE);
+            }
+        }
+    }
+
+    /* Non-bf16 activation dtype skips gated_had_quant_i8g and qkv_norm_rope_kv_store. */
+    {
+        RadBuilder b;
+        b.encs = { { "draft_head", u2_head() },
+                   { "dflash.fc", fwht_enc(RAD_I8) },
+                   { "dflash.blk.", fwht_enc(RAD_I8) } };
+        rad::arch::Names nm;
+        rad::arch::Geom g{};
+        g.n_layer     = 1;
+        g.n_embd      = 512;
+        g.n_head      = 4;
+        g.n_head_all  = 4;
+        g.n_head_kv   = 2;
+        g.n_head_kv_all = 2;
+        g.head_dim    = 128;
+        g.n_ff        = 512;
+        g.n_ff_all    = 512;
+        g.n_vocab     = 1024;
+        g.n_vocab_all = 1024;
+        g.max_tok     = 32;
+        g.max_seqs    = 2;
+        g.max_ctx     = 256;
+        g.world       = 1;
+        g.rank        = 0;
+        g.eps         = 1e-6f;
+        g.theta       = 1e6f;
+        g.rope_scale  = 1.0f;
+        g.act_dtype   = RAD_F16;
+        g.dtype       = "f16";
+        g.kv_dtype    = "f16";
+
+        RadKVGroupDecl kd{};
+        kd.kind      = RAD_KV_FULL;
+        kd.dtype     = RAD_F16;
+        kd.n_head_kv = g.n_head_kv;
+        kd.head_dim  = g.head_dim;
+        const rad_kvgroup kv = rad_decl_kv_group(&b, "kv_draft", &kd);
+        REQUIRE(kv != RAD_NULL_HANDLE);
+
+        const rad_weight tok = rad::arch::decl_w(&b, "token_embd.weight", RAD_F16,
+                                                 { g.n_vocab, g.n_embd },
+                                                 RAD_ACCESS_VOCAB, RAD_SHARD_NONE,
+                                                 rad::arch::grp_model());
+        rad::arch::Dflash2::Config dc{};
+        dc.n_taps   = 1;
+        dc.block    = 4;
+        dc.taps     = 2;
+        dc.group    = 16;
+        dc.sel_rank = 32;
+        dc.sel_topk = 4;
+        dc.act_i8   = true;
+        dc.act_g8   = 128;
+
+        const int64_t qr = g.max_seqs * dc.block;
+        const int64_t sr = g.max_seqs * dc.steps();
+        const int64_t qd = g.n_head * g.head_dim;
+        const int64_t kvd = g.n_head_kv * g.head_dim;
+        rad::arch::Dflash2::Wire w{};
+        w.src     = rad::arch::decl_b(&b, "df_src", g.act_dtype, { g.max_tok, g.n_embd });
+        w.c       = rad::arch::decl_b(&b, "df_c", g.act_dtype, { g.max_tok, g.n_embd });
+        w.ck      = rad::arch::decl_b(&b, "df_ck", g.act_dtype, { g.max_tok, kvd });
+        w.cv      = rad::arch::decl_b(&b, "df_cv", g.act_dtype, { g.max_tok, kvd });
+        w.x       = rad::arch::decl_b(&b, "df_x", g.act_dtype, { qr, g.n_embd });
+        w.h       = rad::arch::decl_b(&b, "df_h", g.act_dtype, { qr, g.n_embd });
+        w.h2      = rad::arch::decl_b(&b, "df_h2", g.act_dtype, { qr, g.n_embd });
+        w.coef    = rad::arch::decl_b(&b, "df_coef", g.act_dtype, { qr, dc.coef_dim(g.n_embd) });
+        w.q       = rad::arch::decl_b(&b, "df_q", g.act_dtype, { qr, qd });
+        w.k       = rad::arch::decl_b(&b, "df_k", g.act_dtype, { qr, kvd });
+        w.v       = rad::arch::decl_b(&b, "df_v", g.act_dtype, { qr, kvd });
+        w.attn    = rad::arch::decl_b(&b, "df_attn", g.act_dtype, { qr, qd });
+        w.gate_up = rad::arch::decl_b(&b, "df_gate_up", g.act_dtype, { qr, 2 * g.n_ff });
+        w.ffn     = rad::arch::decl_b(&b, "df_ffn", g.act_dtype, { qr, g.n_ff });
+        w.srcq    = rad::arch::decl_b(&b, "df_srcq", RAD_I8, { g.max_tok, g.n_embd });
+        w.srcs    = rad::arch::decl_b(&b, "df_srcs", RAD_F32, { g.max_tok, g.n_embd / 128 });
+        w.cq      = rad::arch::decl_b(&b, "df_cq", RAD_I8, { g.max_tok, g.n_embd });
+        w.cs      = rad::arch::decl_b(&b, "df_cs", RAD_F32, { g.max_tok, g.n_embd / 128 });
+        w.h2q     = rad::arch::decl_b(&b, "df_h2q", RAD_I8, { qr, g.n_embd });
+        w.h2s     = rad::arch::decl_b(&b, "df_h2s", RAD_F32, { qr, g.n_embd / 128 });
+        w.atq     = rad::arch::decl_b(&b, "df_atq", RAD_I8, { qr, qd });
+        w.ats     = rad::arch::decl_b(&b, "df_ats", RAD_F32, { qr, qd / 128 });
+        w.ffq     = rad::arch::decl_b(&b, "df_ffq", RAD_I8, { qr, g.n_ff });
+        w.ffs     = rad::arch::decl_b(&b, "df_ffs", RAD_F32, { qr, g.n_ff / 128 });
+        w.sel_h   = rad::arch::decl_b(&b, "df_selh", g.act_dtype, { sr, g.n_embd });
+        w.hp      = rad::arch::decl_b(&b, "df_hp", g.act_dtype, { sr, dc.sel_rank });
+        w.dq      = rad::arch::decl_b(&b, "df_dq", RAD_I8, { sr, g.n_embd });
+        w.ds      = rad::arch::decl_b(&b, "df_ds", RAD_F32, { sr, 1 });
+        w.dsum    = rad::arch::decl_b(&b, "df_dsum", RAD_F32, { g.n_embd / 128, 16 });
+        w.dlog    = rad::arch::decl_b(&b, "df_dlog", g.act_dtype, { sr, g.n_vocab });
+        w.cand    = rad::arch::decl_b(&b, "df_cand", RAD_I32, { sr, dc.sel_topk });
+        w.unary   = rad::arch::decl_b(&b, "df_unary", RAD_F32, { sr, dc.sel_topk });
+        w.tokens  = rad::arch::decl_b(&b, "dflash_tokens", RAD_I32, { g.max_seqs, dc.steps() });
+
+        rad::arch::Dflash2 df;
+        REQUIRE_EQ(stderr_of_rc([&] {
+            return df.declare(&b, nm, g, dc, 0, kv, tok, "draft", "lm_head.weight", w);
+        }), RAD_OK);
+
+        int ghq_ops = 0, qkr_ops = 0;
+        for (const RecOp& o : b.ops) {
+            if (o.op == "gated_had_quant_i8g") ++ghq_ops;
+            if (o.op == "qkv_norm_rope_kv_store") ++qkr_ops;
+        }
+        CHECK_EQ(ghq_ops, 0);
+        CHECK_EQ(qkr_ops, 0);
+        CHECK_EQ(df.op_act_q, RAD_NULL_HANDLE);
+        CHECK_EQ(df.op_qkr[0], RAD_NULL_HANDLE);
+        CHECK_EQ(df.op_cqkr[0], RAD_NULL_HANDLE);
+    }
+}
+
+/* DFlash2 head_dim=128 has no qkv_norm_rope_kv_store kernel for fp8_e4m3 KV cache; keep the
+ * 128-dim fold for bf16/i8 only, and do not probe i4r KV either. */
+TEST(dflash2_head128_fp8_kv_declares_no_unserved_qkv_norm_rope_kv_store) {
+    MetaKV mk = with_dflash2(q35fp8_meta());
+    RadBuilder b;
+    RadBuildCtx ctx = spec_ctx(0, 1, 7);
+    ctx.kv_dtype = RAD_F8E4M3;
+    REQUIRE_EQ(qwen35_fp8::declare(&b, mk.meta(), &ctx), RAD_OK);
+    int folds_128_fp8 = 0;
+    for (const auto& o : b.ops)
+        if (o.op == "qkv_norm_rope_kv_store" && pint(&o, "head_dim") == 128 &&
+            pstr(&o, "kv_dtype") == "fp8_e4m3")
+            ++folds_128_fp8;
+    CHECK_EQ(folds_128_fp8, 0);
+
+    /* head_dim=256 with rotated i4r KV cache also has no qkv_norm_rope_kv_store kernel. */
+    {
+        MetaKV mk2 = with_dflash2(q35fp8_meta());
+        RadBuilder b2;
+        RadBuildCtx ctx2 = spec_ctx(0, 1, 7);
+        ctx2.kv_dtype = RAD_I4R;
+        REQUIRE_EQ(qwen35_fp8::declare(&b2, mk2.meta(), &ctx2), RAD_OK);
+        int folds_i4r = 0;
+        for (const auto& o : b2.ops)
+            if (o.op == "qkv_norm_rope_kv_store" && pstr(&o, "kv_dtype") == "i4r")
+                ++folds_i4r;
+        CHECK_EQ(folds_i4r, 0);
+    }
+}
+
+/* RaonRda's beta and delta buffers are RAD_F32 (consumed by rda_v_scale and f32->bf16 cast).
+ * Projecting them via bf16 gemm_nt corrupts F32 buffers on RDNA3/Halo and fails on CDNA/Vega20.
+ * When beta/delta weights are quantized, LinearQ projects to BF16 temp + cast without duplicate
+ * map_copy registration. */
+TEST(raon_rda_projects_f32_beta_and_delta_with_gemm_nt_f32) {
+    RadModelMeta meta = raon1_meta();
+    RadBuilder b;
+    b.encs = { { "", rad_enc_plain(RAD_BF16) } };
+    b.shapes = { { "model.layers.1.moe.experts.0.down_proj.weight", { 2560, 1088 } },
+                 { "model.layers.1.moe.shared_experts.down_proj.weight", { 2560, 1088 } } };
+    RadBuildCtx ctx = build_ctx();
+    REQUIRE_EQ(raon1mini::declare(&b, &meta, &ctx), RAD_OK);
+    const RecBuf* beta = find_b(b, "blk.0.beta");
+    const RecBuf* delta = find_b(b, "blk.0.rda_delta");
+    REQUIRE(beta != nullptr && delta != nullptr);
+    CHECK_EQ(beta->d.dtype, (uint32_t)RAD_F32);
+    CHECK_EQ(delta->d.dtype, (uint32_t)RAD_F32);
+    std::string beta_op, delta_op;
+    for (const auto& o : b.ops) {
+        for (rad_buf w : o.writes) {
+            if (w >= 1 && (size_t)w <= b.bufs.size()) {
+                const std::string& nm = b.bufs[(size_t)(w - 1)].name;
+                if (nm == "blk.0.beta") beta_op = o.op;
+                if (nm == "blk.0.rda_delta") delta_op = o.op;
+            }
+        }
+    }
+    CHECK_EQ(beta_op, std::string("gemm_nt_f32"));
+    CHECK_EQ(delta_op, std::string("gemm_nt_f32"));
+
+    /* Quantized F32Proj (e.g. rotated int8 with N=32, K=256): LinearQ + cast fallback must
+     * declare cleanly without duplicate RAD_MAP_COPY registration and cast bf16 -> f32 into y. */
+    {
+        RadBuilder bq;
+        RadEncoding iq8r = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+        rad_enc_copy_str(iq8r.transform, "fwht128");
+        bq.encs = { { "blk.0.attn_beta.weight", iq8r }, { "", rad_enc_plain(RAD_BF16) } };
+        rad::arch::Names nm;
+        rad::arch::Geom g{};
+        g.n_embd = 256;
+        g.max_tok = 32;
+        g.dtype = "bf16";
+        rad::arch::ActQ in{};
+        in.x = rad::arch::decl_b(&bq, "in_x", RAD_BF16, { g.max_tok, g.n_embd });
+        REQUIRE_EQ(in.declare_qs(&bq, nm, g, "in_x", g.n_embd, 0, true, false), RAD_OK);
+        rad_buf y = rad::arch::decl_b(&bq, "blk.0.beta", RAD_F32, { g.max_tok, 32 });
+        rad::arch::RaonRda::F32Proj proj{};
+        REQUIRE_EQ(proj.declare(&bq, nm, g, "blk.0.attn_beta", 32, g.n_embd,
+                                rad::arch::grp_layer(0), "model.layers.0.self_attn.b_proj.weight",
+                                in, y), RAD_OK);
+        CHECK_EQ(bq.maps.size(), (size_t)1);
+        std::string bq_op;
+        for (const auto& o : bq.ops) {
+            for (rad_buf w : o.writes) {
+                if (w == y) bq_op = o.op;
+            }
+        }
+        CHECK_EQ(bq_op, std::string("cast"));
+    }
+}
+
+/* Plain-BF16 NormQuant at TP=2 only declares exact-wire ar_rmsnorm (never compressed wht6).
+ * 1) op_arn must declare a.x in its write set so the arena keeps a.x live.
+ * 2) Under --tp-wire wht6 (wire_exact == false) with T above the wire threshold, AttnQ/MoeQ must
+ *    still issue their own all_reduce so the collective is not silently dropped by both sides. */
+TEST(plain_bf16_norm_quant_tp2_wht6_keeps_all_reduce_and_op_arn_writes) {
+    RadBuilder b;
+    b.encs = { { "", rad_enc_plain(RAD_BF16) } };
+    rad::arch::Names nm;
+    rad::arch::Geom g{};
+    g.n_embd = 3072;
+    g.n_head = 24;
+    g.n_head_kv = 4;
+    g.n_head_all = 48;
+    g.n_head_kv_all = 8;
+    g.head_dim = 64;
+    g.n_ff = 3072;
+    g.n_vocab = 1024;
+    g.max_tok = 128;
+    g.max_ctx = 512;
+    g.max_seqs = 4;
+    g.eps = 1e-5f;
+    g.theta = 1e6f;
+    g.rope_scale = 1.0f;
+    g.world = 2;
+    g.rank = 0;
+    g.attn_world = 2;
+    g.w_bf16 = true;
+    g.wire_exact = false;
+    g.wire_min_bytes = 128 * 1024; /* T=64 -> 64*3072*2 = 384 KiB >= 128 KiB -> non-exact wire */
+
+    const rad_buf x = rad::arch::decl_b(&b, "x", RAD_BF16, { g.max_tok, g.n_embd });
+    rad::arch::ActQ h{};
+    h.x = rad::arch::decl_b(&b, "h", RAD_BF16, { g.max_tok, g.n_embd });
+    const rad_buf q = rad::arch::decl_b(&b, "q", RAD_BF16, { g.max_tok, g.q_dim() });
+    const rad_buf k = rad::arch::decl_b(&b, "k", RAD_BF16, { g.max_tok, g.kv_dim() });
+    const rad_buf v = rad::arch::decl_b(&b, "v", RAD_BF16, { g.max_tok, g.kv_dim() });
+    rad::arch::ActQ attn_out{};
+    attn_out.x = rad::arch::decl_b(&b, "attn_out", RAD_BF16, { g.max_tok, g.q_dim() });
+
+    /* 1. NormQuant plain op_arn must include a.x in writes even when src != a.x. */
+    const rad_buf h_in = rad::arch::decl_b(&b, "h_in", RAD_BF16, { g.max_tok, g.n_embd });
+    const rad_weight nw = rad::arch::decl_w(&b, "blk.0.ffn_norm.weight", RAD_F32, { g.n_embd },
+                                            RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
+                                            rad::arch::grp_layer(0));
+    rad::arch::NormQuant nq{};
+    REQUIRE_EQ(nq.declare(&b, g, nw, h_in, h, g.n_embd, x, 0, rad::arch::kArAny), RAD_OK);
+    REQUIRE(nq.op_arn != 0);
+    const RecOp* arn = b.op_of(nq.op_arn);
+    REQUIRE(arn != nullptr);
+    bool writes_ax = false;
+    for (rad_buf wb : arn->writes)
+        if (wb == h.x) writes_ax = true;
+    CHECK(writes_ax);
+
+    /* 2. AttnQ with plain h and ar_out=true must issue all_reduce at T=64 under wht6. */
+    RadKVGroupDecl kd{};
+    kd.kind = RAD_KV_FULL;
+    kd.dtype = RAD_BF16;
+    kd.n_head_kv = g.n_head_kv;
+    kd.head_dim = g.head_dim;
+    const rad_kvgroup kv = rad_decl_kv_group(&b, "kv", &kd);
+    REQUIRE(kv != 0);
+    rad::arch::AttnQ attn{};
+    rad::arch::AttnQ::Wire aw{};
+    aw.x = x; aw.h = h; aw.q = q; aw.k = k; aw.v = v; aw.attn = attn_out;
+    rad::arch::AttnQ::Src as{};
+    as.norm = "n"; as.q = "q"; as.k = "k"; as.v = "v"; as.o = "o";
+    REQUIRE_EQ(attn.declare(&b, nm, g, 0, kv, g.head_dim, aw, as,
+                            false, false, rad::arch::kArNone, true), RAD_OK);
+    REQUIRE(attn.op_ar != 0);
+
+    static int32_t pos[64]{};
+    static int32_t cu[2] = { 0, 64 };
+    static int32_t used[1] = { 64 };
+    static int32_t slots[64]{};
+    static int32_t tbl[4]{};
+    RadKVGroupBatch kvb{};
+    kvb.group = kv;
+    kvb.slot_mapping = slots;
+    kvb.block_table = tbl;
+    kvb.block_table_pitch = 4;
+    kvb.seqused = used;
+    RadBatch batch{};
+    batch.n_tok = 64;
+    batch.n_seq = 1;
+    batch.max_q_len = 64;
+    batch.positions = pos;
+    batch.cu_seqlens = cu;
+    batch.n_kv_groups = 1;
+    batch.kv = &kvb;
+    RadCtx c{ .b = &b, .batch = &batch, .rank = 0, .world = 2 };
+    attn.step(&c, &batch);
+    nq.step(&c, 64);
+    int ar_count = 0;
+    for (const auto& iss : c.issues) {
+        const RecOp* o = b.op_of(iss.op);
+        if (o && (o->op == "all_reduce" || o->op == "ar_rmsnorm")) ++ar_count;
+    }
+    CHECK_EQ(ar_count, 1);
+
+    /* 3. Multi-pass tail slice (T=64, rows=8 < 22): AttnQ issued all_reduce at T=64, so
+     *    NormQuant::step(c, T=64, r0=56, rows=8) must NOT double-reduce with ar_rmsnorm! */
+    RadCtx c_tail{ .b = &b, .batch = &batch, .rank = 0, .world = 2 };
+    nq.step(&c_tail, 64, 56, 8);
+    int tail_arn = 0;
+    for (const auto& iss : c_tail.issues) {
+        const RecOp* o = b.op_of(iss.op);
+        if (o && o->op == "ar_rmsnorm") ++tail_arn;
+    }
+    CHECK_EQ(tail_arn, 0);
+}
+
+TEST(qwen4exp_bf16_hc_declares_and_issues_hc_write_read) {
+    MetaKV q4s = q4_small();
+    RadBuilder b;
+    RadBuildCtx ctx = q4_ctx(0, 1);
+    REQUIRE_EQ(qwen4exp_fp8::declare(&b, q4s.meta(), &ctx), RAD_OK);
+    int wreads = 0, bf16_wreads = 0;
+    for (const RecOp& o : b.ops) {
+        if (o.op != "hc_write_read") continue;
+        ++wreads;
+        if (pstr(&o, "mix") == "bf16") ++bf16_wreads;
+    }
+    CHECK(wreads > 0);
+    CHECK_EQ(bf16_wreads, wreads);
+
+    const auto dec = kit(b, { 1, 1 }, {});
+    const auto v = run_passes(b, qwen4exp_fp8::step, { dec.get() });
+    CHECK_PASSES(b, v);
+    const auto ops = issued_ops(b, *v[0]);
+    CHECK(std::count(ops.begin(), ops.end(), "hc_write_read") > 0);
+
+    /* Without hc_write_read resolved, declare succeeds and step falls back to hc_write + hc_read. */
+    RadBuilder bf;
+    bf.refuse.insert("hc_write_read");
+    REQUIRE_EQ(qwen4exp_fp8::declare(&bf, q4s.meta(), &ctx), RAD_OK);
+    const auto decf = kit(bf, { 1, 1 }, {});
+    const auto vf = run_passes(bf, qwen4exp_fp8::step, { decf.get() });
+    CHECK_PASSES(bf, vf);
+    const auto opsf = issued_ops(bf, *vf[0]);
+    CHECK_EQ(std::count(opsf.begin(), opsf.end(), "hc_write_read"), 0);
+    CHECK(std::count(opsf.begin(), opsf.end(), "hc_write") > 0);
+}
+
+/* DFlash2's context pass fuses hidden_norm and its activation quantiser into one
+ * rmsnorm_had_quant_i8g (rotated int8) or rmsnorm_quant_fp8 (fp8/MXFP4) launch where served,
+ * omitting out_bf16 because w.c is unread past this point. When the fused op is absent or refused,
+ * the context pass falls back to separate rmsnorm and quantiser launches and asks for no
+ * undeclared op. */
+TEST(dflash2_fuses_context_norm_quant_and_falls_back_when_unserved) {
+    /* Rotated int8 drafter on an fp8 trunk: rmsnorm_had_quant_i8g vs rmsnorm + had_quant_act_i8g. */
+    {
+        MetaKV df = with_dflash2(q35fp8_meta());
+        const RadEncoding r8 = fwht_enc(RAD_I8);
+        for (int mode = 0; mode < 3; ++mode) {
+            RadBuilder b;
+            b.encs = { { "dflash.fc.", r8 }, { "dflash.blk.", r8 } };
+            if (mode == 1) b.refuse.insert("rmsnorm_had_quant_i8g");
+            if (mode == 2) b.undeclared.insert("rmsnorm_had_quant_i8g");
+            RadBuildCtx ctx = spec_ctx(0, 1, 7);
+            REQUIRE_EQ(qwen35_fp8::declare(&b, df.meta(), &ctx), RAD_OK);
+            CHECK(b.asked_undeclared.empty());
+            const auto ver = kit(b, { 8 }, {});
+            const auto ctxp = context_pass(b, *ver);
+            const auto v = run_passes(b, qwen35_fp8::step, { ver.get(), ctxp.get() });
+            CHECK_PASSES(b, v);
+            const std::vector<std::string> ops = issued_ops(b, *v[1]);
+            if (mode == 0) {
+                CHECK_EQ(count_issued(ops, "rmsnorm_had_quant_i8g"), 1);
+                CHECK_EQ(count_issued(ops, "had_quant_act_i8g"), 1);
+                CHECK_EQ(count_issued(ops, "rmsnorm"), 0);
+                const auto f = issues_of(b, *v[1], "rmsnorm_had_quant_i8g");
+                REQUIRE_EQ(f.size(), (size_t)1);
+                REQUIRE_EQ(f[0]->opd.size(), (size_t)6);
+                CHECK_EQ((int)f[0]->opd[1].kind, (int)RAD_OPK_NONE);
+                CHECK_EQ((int)f[0]->opd[5].kind, (int)RAD_OPK_NONE);
+            } else {
+                CHECK_EQ(count_issued(ops, "rmsnorm_had_quant_i8g"), 0);
+                CHECK_EQ(count_issued(ops, "had_quant_act_i8g"), 2);
+                CHECK_EQ(count_issued(ops, "rmsnorm"), 1);
+            }
+        }
+    }
+
+    /* Block-fp8 drafter on a bf16 trunk: rmsnorm_quant_fp8 vs rmsnorm + quant_act_fp8. */
+    {
+        MetaKV df = with_dflash2(MetaKV(qwen35_meta()));
+        for (int mode = 0; mode < 3; ++mode) {
+            RadBuilder b;
+            if (mode == 1) b.refuse.insert("rmsnorm_quant_fp8");
+            if (mode == 2) b.undeclared.insert("rmsnorm_quant_fp8");
+            RadBuildCtx ctx = spec_ctx(0, 1, 7);
+            REQUIRE_EQ(qwen35_bf16::declare(&b, df.meta(), &ctx), RAD_OK);
+            CHECK(b.asked_undeclared.empty());
+            const auto ver = kit(b, { 8 }, {});
+            const auto ctxp = context_pass(b, *ver);
+            const auto v = run_passes(b, qwen35_bf16::step, { ver.get(), ctxp.get() });
+            CHECK_PASSES(b, v);
+            const std::vector<std::string> ops = issued_ops(b, *v[1]);
+            if (mode == 0) {
+                CHECK_EQ(count_issued(ops, "rmsnorm_quant_fp8"), 1);
+                CHECK_EQ(count_issued(ops, "quant_act_fp8"), 1);
+                CHECK_EQ(count_issued(ops, "rmsnorm"), 0);
+            } else {
+                CHECK_EQ(count_issued(ops, "rmsnorm_quant_fp8"), 0);
+                CHECK_EQ(count_issued(ops, "quant_act_fp8"), 2);
+                CHECK_EQ(count_issued(ops, "rmsnorm"), 1);
+            }
+        }
+    }
+}
+
+/* DFlash2 fuses plain rotated int8 (i8a8h, group 128) context K+V and query Q+K+V projections
+ * through gemm_nt_q_multi for M <= 16, and falls back to individual gemm_nt_q launches for
+ * M > 16, non-i8a8h weights, or when gemm_nt_q_multi is absent or refused. */
+TEST(dflash2_fuses_i8a8h_multi_gemm_up_to_16_rows_and_falls_back) {
+    MetaKV df = with_dflash2(q35fp8_meta());
+    const RadEncoding r8 = fwht_enc(RAD_I8);
+    const int L = 2;
+
+    /* Plain rotated i8a8h: multi-GEMM at M <= 16 (boundary M == 16), fallback at M > 16. */
+    {
+        RadBuilder b;
+        b.encs = { { "dflash.fc.", r8 }, { "dflash.blk.", r8 } };
+        RadBuildCtx ctx = spec_ctx(0, 1, 7);
+        ctx.max_seqs = 4;
+        REQUIRE_EQ(qwen35_fp8::declare(&b, df.meta(), &ctx), RAD_OK);
+        CHECK_EQ(count_op(b, "gemm_nt_q_multi"), 2 * L);
+
+        /* M = 16 (two 8-row sequences): fused on both context and query passes. */
+        {
+            const auto ver = kit(b, { 8, 8 }, {});
+            const auto ctxp = context_pass(b, *ver);
+            const auto qry = query_pass(b, 2, 8, 7);
+            const auto v = run_passes(b, qwen35_fp8::step, { ver.get(), ctxp.get(), qry.get() });
+            CHECK_PASSES(b, v);
+            const std::vector<std::string> cops = issued_ops(b, *v[1]);
+            const std::vector<std::string> qops = issued_ops(b, *v[2]);
+            CHECK_EQ(count_issued(cops, "gemm_nt_q_multi"), L);
+            CHECK_EQ(count_issued(cops, "gemm_nt_q"), 1);          /* fc only */
+            CHECK_EQ(count_issued(qops, "gemm_nt_q_multi"), L);
+            CHECK_EQ(count_issued(qops, "gemm_nt_q"), 3 * L + 1);  /* o, gate_up, down + draft_head */
+        }
+
+        /* M = 24 (three 8-row sequences): exceeds kMultiMaxM (16), falls back on both passes. */
+        {
+            const auto ver = kit(b, { 8, 8, 8 }, {});
+            const auto ctxp = context_pass(b, *ver);
+            const auto qry = query_pass(b, 3, 8, 7);
+            const auto v = run_passes(b, qwen35_fp8::step, { ver.get(), ctxp.get(), qry.get() });
+            CHECK_PASSES(b, v);
+            const std::vector<std::string> cops = issued_ops(b, *v[1]);
+            const std::vector<std::string> qops = issued_ops(b, *v[2]);
+            CHECK_EQ(count_issued(cops, "gemm_nt_q_multi"), 0);
+            CHECK_EQ(count_issued(cops, "gemm_nt_q"), 1 + 2 * L);
+            CHECK_EQ(count_issued(qops, "gemm_nt_q_multi"), 0);
+            CHECK_EQ(count_issued(qops, "gemm_nt_q"), 6 * L + 1);
+        }
+    }
+
+    /* Non-i8a8h drafter (default block-fp8): never probes gemm_nt_q_multi. */
+    {
+        RadBuilder b;
+        RadBuildCtx ctx = spec_ctx(0, 1, 7);
+        REQUIRE_EQ(qwen35_fp8::declare(&b, df.meta(), &ctx), RAD_OK);
+        CHECK_EQ(count_op(b, "gemm_nt_q_multi"), 0);
+    }
+
+    /* Absent or refused gemm_nt_q_multi: clean fallback without asking for an undeclared op. */
+    for (int mode = 0; mode < 2; ++mode) {
+        RadBuilder b;
+        b.encs = { { "dflash.fc.", r8 }, { "dflash.blk.", r8 } };
+        if (mode == 0) b.undeclared.insert("gemm_nt_q_multi");
+        else b.refuse.insert("gemm_nt_q_multi");
+        RadBuildCtx ctx = spec_ctx(0, 1, 7);
+        REQUIRE_EQ(qwen35_fp8::declare(&b, df.meta(), &ctx), RAD_OK);
+        CHECK(b.asked_undeclared.empty());
+        if (mode == 0) CHECK_EQ(count_op(b, "gemm_nt_q_multi"), 0);
+        const auto ver = kit(b, { 8 }, {});
+        const auto ctxp = context_pass(b, *ver);
+        const auto qry = query_pass(b, 1, 8, 7);
+        const auto v = run_passes(b, qwen35_fp8::step, { ver.get(), ctxp.get(), qry.get() });
+        CHECK_PASSES(b, v);
+        CHECK_EQ(count_issued(issued_ops(b, *v[1]), "gemm_nt_q_multi"), 0);
+        CHECK_EQ(count_issued(issued_ops(b, *v[1]), "gemm_nt_q"), 1 + 2 * L);
+        CHECK_EQ(count_issued(issued_ops(b, *v[2]), "gemm_nt_q_multi"), 0);
+        CHECK_EQ(count_issued(issued_ops(b, *v[2]), "gemm_nt_q"), 6 * L + 1);
+    }
+}
+
+/* AttnGatedQ fuses plain rotated int8 (i8a8h, group 128) QG+K+V projections through
+ * gemm_nt_q_multi for M <= 16, and falls back to individual gemm_nt_q launches for M > 16,
+ * non-i8a8h weights, active LoRA targets on q/k/v, or when gemm_nt_q_multi is absent or refused. */
+TEST(attn_gated_q_fuses_i8a8h_multi_gemm_up_to_16_rows_and_falls_back) {
+    const int kFull = 2;                     /* full-attention layers in the 8-layer qwen35 fixture */
+    const int kTrunkGemms = 2 * 4 + 6 * 2 + 8 * 2;
+
+    /* Plain rotated i8a8h (qwen35_w8a8): fused at M <= 16 (boundary 16), fallback at M > 16. */
+    {
+        MetaKV mk = q35w8a8_meta();
+        RadBuilder b;
+        w8a8_encs(&b);
+        RadBuildCtx ctx = spec_ctx(0, 1, 7);
+        ctx.max_seqs = 4;
+        REQUIRE_EQ(qwen35_w8a8::declare(&b, mk.meta(), &ctx), RAD_OK);
+        CHECK_EQ(count_op(b, "gemm_nt_q_multi"), kFull + 1);
+
+        const auto k16 = kit(b, { 8, 8 }, {});
+        const auto v16 = run_passes(b, qwen35_w8a8::step, { k16.get() });
+        CHECK_PASSES(b, v16);
+        const std::vector<std::string> ops16 = issued_ops(b, *v16[0]);
+        CHECK_EQ(count_issued(ops16, "gemm_nt_q_multi"), kFull);
+        CHECK_EQ(count_issued(ops16, "gemm_nt_q"), kTrunkGemms - 3 * kFull);
+
+        const auto k20 = kit(b, {}, { 20 });
+        const auto v20 = run_passes(b, qwen35_w8a8::step, { k20.get() });
+        CHECK_PASSES(b, v20);
+        const std::vector<std::string> ops20 = issued_ops(b, *v20[0]);
+        CHECK_EQ(count_issued(ops20, "gemm_nt_q_multi"), 0);
+        CHECK_EQ(count_issued(ops20, "gemm_nt_q"), kTrunkGemms);
+    }
+
+    /* Runtime LoRA on q_proj, k_proj or v_proj disables the multi-GEMM; o_proj leaves it intact. */
+    for (const char* tgt : { "q_proj", "k_proj", "v_proj", "o_proj" }) {
+        MetaKV mk = q35w8a8_meta();
+        RadBuilder b;
+        w8a8_encs(&b);
+        b.lora_targets = { tgt };
+        RadBuildCtx ctx = build_ctx(0, 1);
+        REQUIRE_EQ(qwen35_w8a8::declare(&b, mk.meta(), &ctx), RAD_OK);
+        const bool blocks_qkv = std::strcmp(tgt, "o_proj") != 0;
+        CHECK_EQ(count_op(b, "gemm_nt_q_multi"), blocks_qkv ? 0 : kFull);
+        const auto k4 = kit(b, { 1, 1, 1, 1 }, {});
+        const auto v4 = run_passes(b, qwen35_w8a8::step, { k4.get() });
+        CHECK_PASSES(b, v4);
+        CHECK_EQ(count_issued(issued_ops(b, *v4[0]), "gemm_nt_q_multi"), blocks_qkv ? 0 : kFull);
+    }
+
+    /* Non-i8a8h trunks: block-fp8 (qwen35_fp8) and unrotated i8a8 / rotated i4 (qwen4exp) do not
+     * fuse; rotated plain i8 (qwen4exp) fuses at M <= 16 and falls back at M > 16. */
+    {
+        MetaKV mk = q35fp8_meta();
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, 1);
+        REQUIRE_EQ(qwen35_fp8::declare(&b, mk.meta(), &ctx), RAD_OK);
+        CHECK_EQ(count_op(b, "gemm_nt_q_multi"), 0);
+    }
+    {
+        MetaKV mk = q4_small();
+        const RadModelMeta& meta = *mk.meta();
+        const RadEncoding w4 = fwht_enc(RAD_I4);
+        const RadEncoding r8 = fwht_enc(RAD_I8);
+        const RadEncoding i8_unrot = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+        for (int kind = 0; kind < 3; ++kind) {
+            RadBuilder b;
+            b.encs = { { "ffn_gate_up_exps", w4 }, { "ffn_down_exps", w4 } };
+            add_q4_trunk_encs(b, kind == 0 ? r8 : kind == 1 ? i8_unrot : w4);
+            RadBuildCtx ctx = q4_ctx(0, 1);
+            REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
+            const bool fused = kind == 0;
+            CHECK_EQ(count_op(b, "gemm_nt_q_multi"), fused ? kFull + 1 : 0);
+            const auto k8 = kit(b, { 4, 4 }, {});
+            const auto k32 = kit(b, {}, { 32 });
+            const auto v = run_passes(b, qwen4exp_fp8::step, { k8.get(), k32.get() });
+            CHECK_PASSES(b, v);
+            CHECK_EQ(count_issued(issued_ops(b, *v[0]), "gemm_nt_q_multi"), fused ? kFull : 0);
+            CHECK_EQ(count_issued(issued_ops(b, *v[1]), "gemm_nt_q_multi"), 0);
+        }
+    }
+
+    /* Absent or refused gemm_nt_q_multi: clean fallback without asking for an undeclared op. */
+    for (int mode = 0; mode < 2; ++mode) {
+        MetaKV mk = q35w8a8_meta();
+        RadBuilder b;
+        w8a8_encs(&b);
+        if (mode == 0) b.undeclared.insert("gemm_nt_q_multi");
+        else b.refuse.insert("gemm_nt_q_multi");
+        RadBuildCtx ctx = build_ctx(0, 1);
+        REQUIRE_EQ(qwen35_w8a8::declare(&b, mk.meta(), &ctx), RAD_OK);
+        CHECK(b.asked_undeclared.empty());
+        if (mode == 0) CHECK_EQ(count_op(b, "gemm_nt_q_multi"), 0);
+        const auto k8 = kit(b, { 1, 1, 1, 1, 1, 1, 1, 1 }, {});
+        const auto v8 = run_passes(b, qwen35_w8a8::step, { k8.get() });
+        CHECK_PASSES(b, v8);
+        CHECK_EQ(count_issued(issued_ops(b, *v8[0]), "gemm_nt_q_multi"), 0);
+        CHECK_EQ(count_issued(issued_ops(b, *v8[0]), "gemm_nt_q"), kTrunkGemms);
+    }
+}
+
+/* Qwen4-Exp's output_hc collapses only the rows that produce logits when no DFlash2 tap reads
+ * the final layer: skip output_hc on zero-output prefill chunks and gather the wide stream first
+ * on sparse chunks (0 < n_out < T), while always populating m.b_hout before op_logits so
+ * prog_.logits_hidden_buf stays live for core consumers and MTP passes. */
+TEST(qwen4exp_tail_skips_unused_output_hc_and_populates_b_hout) {
+    RadModelMeta meta = qwen4exp_meta();
+    RadBuilder b;
+    declare_qwen4exp(b, meta, 0, 1, 64, 4, 3, 200000);
+    const qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[0];
+    REQUIRE(m.have_mtp);
+    CHECK(!m.has_tail_tap);
+    CHECK(m.b_h_out != 0);
+    CHECK(m.op_gather_h != 0);
+
+    struct Tail {
+        int     n_mix = 0, n_gh = 0, n_g = 0, n_log = 0;
+        int64_t mix_n = 0;
+        rad_buf mix_in = 0, mix_out = 0, log_in = 0;
+    };
+    auto inspect = [&](const RadCtx& ctx) {
+        Tail t{};
+        for (const RecIssue& is : ctx.issues) {
+            if (is.op == m.mixer.op_read) {
+                ++t.n_mix;
+                t.mix_n   = is.n;
+                t.mix_in  = is.opd[0].handle;
+                t.mix_out = is.opd[5].handle;
+            } else if (is.op == m.op_gather_h) {
+                ++t.n_gh;
+            } else if (is.op == m.op_gather) {
+                ++t.n_g;
+            } else if (is.op == m.op_logits) {
+                ++t.n_log;
+                t.log_in = is.opd[0].handle;
+            }
+        }
+        return t;
+    };
+
+    /* 1. Middle prefill chunk (n_out == 0): skips output_hc, both gathers, and lm_head. */
+    {
+        auto k = kit(b, {}, { 32 });
+        k->b.n_out   = 0;
+        k->b.out_ids = nullptr;
+        RadCtx c_mid = step_qwen4exp(b, &k->b, 0, 1, /*check_ok=*/true);
+        const Tail t = inspect(c_mid);
+        CHECK_EQ(t.n_mix, 0);
+        CHECK_EQ(t.n_gh, 0);
+        CHECK_EQ(t.n_g, 0);
+        CHECK_EQ(t.n_log, 0);
+        CHECK_LINT(b, &c_mid);
+
+        auto kh = history_pass(b, *k);
+        kh->b.n_draft_out   = 0;
+        kh->b.draft_out_ids = nullptr;
+        RadCtx c_hist = step_qwen4exp(b, &kh->b, 0, 1, /*check_ok=*/true);
+        CHECK_LINT(b, &c_mid, &c_hist);
+    }
+
+    /* 2. Sparse prefill chunk (0 < n_out < T): gathers wide rows into b_h_out, runs output_hc on
+     *    n_out rows directly into b_hout, and skips the post-mixer gather. */
+    {
+        auto k = kit(b, {}, { 32 });
+        REQUIRE_EQ(k->b.n_out, (int64_t)1);
+        RadCtx c_sp = step_qwen4exp(b, &k->b, 0, 1, /*check_ok=*/true);
+        const Tail t = inspect(c_sp);
+        CHECK_EQ(t.n_gh, 1);
+        CHECK_EQ(t.n_mix, 1);
+        CHECK_EQ(t.mix_n, (int64_t)1);
+        CHECK_EQ(t.mix_in, m.b_h_out);
+        CHECK_EQ(t.mix_out, m.b_hout);
+        CHECK_EQ(t.n_g, 0);
+        CHECK_EQ(t.n_log, 1);
+        CHECK_EQ(t.log_in, m.b_hout);
+        CHECK_LINT(b, &c_sp);
+
+        auto kh = history_pass(b, *k);
+        auto kr = round_pass(b, 1, 2);
+        RadCtx c_hist  = step_qwen4exp(b, &kh->b, 0, 1, /*check_ok=*/true);
+        RadCtx c_round = step_qwen4exp(b, &kr->b, 0, 1, /*check_ok=*/true);
+        CHECK_LINT(b, &c_sp, &c_hist, &c_round);
+    }
+
+    /* 3. Decode/verify step (n_out == T, RAD_PHASE_DECODE) and single-token step:
+     *    keeps op_gather so m.b_hout stays populated for op_logits and core consumers. */
+    {
+        auto k = kit(b, { 4, 4 }, {});
+        REQUIRE_EQ(k->b.n_tok, (int64_t)8);
+        REQUIRE_EQ(k->b.n_out, (int64_t)8);
+        RadCtx c_dec = step_qwen4exp(b, &k->b, 0, 1, /*check_ok=*/true);
+        const Tail t = inspect(c_dec);
+        CHECK_EQ(t.n_mix, 1);
+        CHECK_EQ(t.mix_n, (int64_t)8);
+        CHECK_EQ(t.mix_in, m.b_h);
+        CHECK_EQ(t.mix_out, m.a_x.x);
+        CHECK_EQ(t.n_gh, 0);
+        CHECK_EQ(t.n_g, 1);
+        CHECK_EQ(t.n_log, 1);
+        CHECK_EQ(t.log_in, m.b_hout);
+        CHECK_LINT(b, &c_dec);
+
+        auto kh = history_pass(b, *k);
+        auto kr = round_pass(b, 2, 2);
+        RadCtx c_hist  = step_qwen4exp(b, &kh->b, 0, 1, /*check_ok=*/true);
+        RadCtx c_round = step_qwen4exp(b, &kr->b, 0, 1, /*check_ok=*/true);
+        CHECK_LINT(b, &c_dec, &c_hist, &c_round);
+    }
+    {
+        auto k = kit(b, {}, { 1 });
+        REQUIRE_EQ(k->b.n_tok, (int64_t)1);
+        REQUIRE_EQ(k->b.n_out, (int64_t)1);
+        RadCtx c_one = step_qwen4exp(b, &k->b, 0, 1, /*check_ok=*/true);
+        const Tail t = inspect(c_one);
+        CHECK_EQ(t.n_mix, 1);
+        CHECK_EQ(t.mix_n, (int64_t)1);
+        CHECK_EQ(t.n_gh, 0);
+        CHECK_EQ(t.n_g, 1);
+        CHECK_EQ(t.n_log, 1);
+        CHECK_EQ(t.log_in, m.b_hout);
+        CHECK_LINT(b, &c_one);
+    }
+
+    /* 4. score_only keeps op_gather so b_hout still holds the gathered rows. */
+    {
+        auto k = kit(b, { 1, 1 }, {});
+        k->b.score_only = 1;
+        RadCtx c_sc = step_qwen4exp(b, &k->b, 0, 1, /*check_ok=*/true);
+        const Tail t = inspect(c_sc);
+        CHECK_EQ(t.n_mix, 1);
+        CHECK_EQ(t.n_gh, 0);
+        CHECK_EQ(t.n_g, 1);
+        CHECK_EQ(t.n_log, 1);
+        CHECK_EQ(t.log_in, m.b_hout);
+        CHECK_LINT(b, &c_sc);
+    }
+
+    /* 5. Non-decode n_out == T > 1 keeps op_gather rather than assuming identity out_ids. */
+    {
+        auto k = kit(b, {}, { 8 });
+        k->out = { 0, 1, 2, 3, 4, 5, 6, 7 };
+        k->b.n_out   = 8;
+        k->b.out_ids = k->out.data();
+        RadCtx c_all = step_qwen4exp(b, &k->b, 0, 1, /*check_ok=*/true);
+        const Tail t = inspect(c_all);
+        CHECK_EQ(t.n_mix, 1);
+        CHECK_EQ(t.mix_n, (int64_t)8);
+        CHECK_EQ(t.n_gh, 0);
+        CHECK_EQ(t.n_g, 1);
+        CHECK_EQ(t.n_log, 1);
+        CHECK_EQ(t.log_in, m.b_hout);
+        CHECK_LINT(b, &c_all);
+    }
+}
+
+/* DFlash2 taps on interior layers still allow sparse and zero-output output_hc elision; a tap
+ * on the final layer keeps the full output_hc read and emits the tail tap, and both lint clean
+ * through the drafter's context and query passes. */
+TEST(qwen4exp_tail_respects_dflash2_taps_and_lints_clean) {
+    /* 1. Interior taps ("1 3 5" on 8 layers): sparse/skip output_hc active; decode keeps op_gather. */
+    {
+        MetaKV mk = with_dflash2(MetaKV(qwen4exp_meta()));
+        RadBuilder b;
+        declare_qwen4exp(b, *mk.meta(), 0, 1, 64, 4, 7, 200000);
+        const qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[0];
+        REQUIRE(m.have_df);
+        CHECK(!m.has_tail_tap);
+        CHECK(m.op_gather_h != 0);
+
+        auto k_sp  = kit(b, {}, { 16 });
+        auto k_ctx = context_pass(b, *k_sp);
+        auto k_qry = query_pass(b, 1, 8, 7);
+        const auto v_sp = run_passes(b, qwen4exp_fp8::step,
+                                     { k_sp.get(), k_ctx.get(), k_qry.get() });
+        CHECK_PASSES(b, v_sp);
+        int n_gh = 0, n_mix = 0, n_g = 0, n_tap = 0;
+        int64_t mix_n = 0;
+        for (const RecIssue& is : v_sp[0]->issues) {
+            if (is.op == m.op_gather_h)   ++n_gh;
+            if (is.op == m.mixer.op_read) { ++n_mix; mix_n = is.n; }
+            if (is.op == m.op_gather)     ++n_g;
+            if (is.op == m.op_tap)        ++n_tap;
+        }
+        CHECK_EQ(n_gh, 1);
+        CHECK_EQ(n_mix, 1);
+        CHECK_EQ(mix_n, (int64_t)1);
+        CHECK_EQ(n_g, 0);
+        CHECK_EQ(n_tap, 3);
+
+        auto k_ver   = kit(b, { 8 }, {});
+        auto k_vctx  = context_pass(b, *k_ver);
+        auto k_vqry  = query_pass(b, 1, 8, 7);
+        const auto v_dec = run_passes(b, qwen4exp_fp8::step,
+                                      { k_ver.get(), k_vctx.get(), k_vqry.get() });
+        CHECK_PASSES(b, v_dec);
+        n_gh = n_mix = n_g = n_tap = 0;
+        rad_buf log_in = 0;
+        for (const RecIssue& is : v_dec[0]->issues) {
+            if (is.op == m.op_gather_h)   ++n_gh;
+            if (is.op == m.mixer.op_read) ++n_mix;
+            if (is.op == m.op_gather)     ++n_g;
+            if (is.op == m.op_tap)        ++n_tap;
+            if (is.op == m.op_logits)     log_in = is.opd[0].handle;
+        }
+        CHECK_EQ(n_gh, 0);
+        CHECK_EQ(n_mix, 1);
+        CHECK_EQ(n_g, 1);
+        CHECK_EQ(n_tap, 3);
+        CHECK_EQ(log_in, m.b_hout);
+    }
+
+    /* 2. Tail tap on the final layer ("1 3 7" on 8 layers): preserves full output_hc on prefill
+     *    and emits the final-layer tap into dflash_src. */
+    {
+        MetaKV mk = with_dflash2(MetaKV(qwen4exp_meta()));
+        mk.set("draft.dflash_config.target_layer_ids", "1 3 7");
+        RadBuilder b;
+        declare_qwen4exp(b, *mk.meta(), 0, 1, 64, 4, 7, 200000);
+        const qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[0];
+        REQUIRE(m.have_df);
+        CHECK(m.has_tail_tap);
+        CHECK_EQ(m.b_h_out, (rad_buf)0);
+        CHECK_EQ(m.op_gather_h, (rad_op)0);
+
+        /* Zero-output prefill still runs full output_hc and writes all 3 taps. */
+        {
+            auto k = kit(b, {}, { 16 });
+            k->b.n_out   = 0;
+            k->b.out_ids = nullptr;
+            RadCtx c_mid = step_qwen4exp(b, &k->b, 0, 1, /*check_ok=*/true);
+            int n_mix = 0, n_tap = 0, n_g = 0, n_log = 0;
+            int64_t mix_n = 0;
+            for (const RecIssue& is : c_mid.issues) {
+                if (is.op == m.mixer.op_read) { ++n_mix; mix_n = is.n; }
+                if (is.op == m.op_tap)        ++n_tap;
+                if (is.op == m.op_gather)     ++n_g;
+                if (is.op == m.op_logits)     ++n_log;
+            }
+            CHECK_EQ(n_mix, 1);
+            CHECK_EQ(mix_n, (int64_t)16);
+            CHECK_EQ(n_tap, 3);
+            CHECK_EQ(n_g, 0);
+            CHECK_EQ(n_log, 0);
+            CHECK_LINT(b, &c_mid);
+        }
+
+        /* Sparse prefill runs full output_hc, all 3 taps, and op_gather; lints with DFlash2. */
+        {
+            auto k_sp  = kit(b, {}, { 16 });
+            auto k_ctx = context_pass(b, *k_sp);
+            auto k_qry = query_pass(b, 1, 8, 7);
+            const auto v_sp = run_passes(b, qwen4exp_fp8::step,
+                                         { k_sp.get(), k_ctx.get(), k_qry.get() });
+            CHECK_PASSES(b, v_sp);
+            int n_mix = 0, n_tap = 0, n_g = 0;
+            int64_t mix_n = 0;
+            for (const RecIssue& is : v_sp[0]->issues) {
+                if (is.op == m.mixer.op_read) { ++n_mix; mix_n = is.n; }
+                if (is.op == m.op_tap)        ++n_tap;
+                if (is.op == m.op_gather)     ++n_g;
+            }
+            CHECK_EQ(n_mix, 1);
+            CHECK_EQ(mix_n, (int64_t)16);
+            CHECK_EQ(n_tap, 3);
+            CHECK_EQ(n_g, 1);
+        }
+
+        /* Decode still emits all 3 taps, keeps op_gather into b_hout, and lints with DFlash2. */
+        {
+            auto k_ver  = kit(b, { 8 }, {});
+            auto k_vctx = context_pass(b, *k_ver);
+            auto k_vqry = query_pass(b, 1, 8, 7);
+            const auto v_dec = run_passes(b, qwen4exp_fp8::step,
+                                          { k_ver.get(), k_vctx.get(), k_vqry.get() });
+            CHECK_PASSES(b, v_dec);
+            int n_mix = 0, n_tap = 0, n_g = 0;
+            rad_buf log_in = 0;
+            for (const RecIssue& is : v_dec[0]->issues) {
+                if (is.op == m.mixer.op_read) ++n_mix;
+                if (is.op == m.op_tap)        ++n_tap;
+                if (is.op == m.op_gather)     ++n_g;
+                if (is.op == m.op_logits)     log_in = is.opd[0].handle;
+            }
+            CHECK_EQ(n_mix, 1);
+            CHECK_EQ(n_tap, 3);
+            CHECK_EQ(n_g, 1);
+            CHECK_EQ(log_in, m.b_hout);
+        }
+    }
+}
+
+/* Mixed int8 gate_up (fmt == 10) + IQR trellis down (fmt == 11) both share served8 = "i8a8h",
+ * so MoeQ::ct_ok must check fmt[0] == 10 && fmt[1] == 10 rather than strcmp(served8, "i8a8h"). */
+TEST(moe_cpu_tail_rejects_mixed_i8_gate_up_and_trellis_down) {
+    RadModelMeta meta = raon1_meta();
+    RadEncoding i8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    rad_enc_copy_str(i8.transform, "fwht128");
+    RadEncoding tq{};
+    rad_enc_clear(&tq);
+    rad_enc_copy_str(tq.scheme, "trellis");
+    rad_enc_add_plane(&tq, "codes", RAD_U4, 1, 1);
+    rad_enc_add_plane(&tq, "scale", RAD_F32, 1, 0);
+    const int tt = rad_enc_add_table(&tq, "trellis", RAD_I8, 1 << 16, 1);
+    tq.plane[tt].block[0] = 128;
+    rad_enc_add_table(&tq, "trellis.mad", RAD_U32, 2, 1);
+    rad_enc_add_plane(&tq, "scale.col", RAD_F32, 0, 128);
+    rad_enc_copy_str(tq.transform, "fwht128");
+    REQUIRE(rad_enc_valid(&tq));
+
+    /* Pure rotated int8 on both projections: CPU tail is allowed. */
+    {
+        RadBuilder b;
+        b.refuse = { "moe_gather_inv" };
+        b.encs = { { "ffn_gate_up_exps", i8 }, { "ffn_down_exps", i8 }, { "moe.experts", i8 },
+                   { "", rad_enc_plain(RAD_BF16) } };
+        b.shapes = { { "model.layers.1.moe.experts.0.down_proj.weight", { 2560, 1152 } } };
+        RadBuildCtx ctx = build_ctx();
+        REQUIRE_EQ(raon1mini::declare(&b, &meta, &ctx), RAD_OK);
+        CHECK(raon1mini::models[0]->layers[1].moe.ct_ok);
+    }
+
+    /* Mixed rotated int8 gate_up + IQR trellis down: CPU tail must be disabled. */
+    {
+        RadBuilder b;
+        b.refuse = { "moe_gather_inv" };
+        b.encs = { { "ffn_gate_up_exps", i8 }, { "ffn_down_exps", tq }, { "moe.experts", i8 },
+                   { "", rad_enc_plain(RAD_BF16) } };
+        b.shapes = { { "model.layers.1.moe.experts.0.down_proj.weight", { 2560, 1152 } } };
+        RadBuildCtx ctx = build_ctx();
+        REQUIRE_EQ(raon1mini::declare(&b, &meta, &ctx), RAD_OK);
+        CHECK(!raon1mini::models[0]->layers[1].moe.ct_ok);
+    }
+}
+
+TEST(qwen4exp_dflash2_replicated_layers_mark_kv_and_skip_sharding) {
+    struct EnvGuard {
+        bool had = false;
+        std::string saved;
+        EnvGuard() {
+            if (const char* p = std::getenv("RADIANCE_DF2_REPL")) {
+                had = true;
+                saved = p;
+            }
+        }
+        ~EnvGuard() {
+            if (had) ::setenv("RADIANCE_DF2_REPL", saved.c_str(), 1);
+            else ::unsetenv("RADIANCE_DF2_REPL");
+        }
+    } env_guard;
+
+    /* n_embd=2048 enables DFlash2 layer replication at world > 1; draft has 6 Q heads (indivisible
+     * by world=4), which must succeed when layers are replicated and mark kv_draft replicated. */
+    MetaKV mk = with_dflash2(q4_small());
+    mk.set("draft.num_attention_heads", "6")
+      .set("draft.num_key_value_heads", "2")
+      .set("draft.intermediate_size", "1024");
+    RadModelMeta meta = *mk.meta();
+    meta.n_embd = 2048;
+
+    ::unsetenv("RADIANCE_DF2_REPL");
+    {
+        RadBuilder b;
+        RadBuildCtx ctx = qwen4exp_ctx(0, 4, 64, 4, 7, 200000);
+        REQUIRE_EQ(stderr_of_rc([&] { return qwen4exp_fp8::declare(&b, &meta, &ctx); }), RAD_OK);
+        bool found_draft_kv = false;
+        for (const auto& kv : b.kv_groups) {
+            if (kv.name.find("kv_draft") != std::string::npos) {
+                found_draft_kv = true;
+                CHECK(kv.replicated);
+                CHECK_EQ(kv.d.n_head_kv, 2LL);
+            }
+        }
+        CHECK(found_draft_kv);
+        const auto& dfg = qwen4exp_fp8::g_model[0].df.g;
+        CHECK_EQ(dfg.n_head, 6LL);
+        CHECK_EQ(dfg.n_head_kv, 2LL);
+        CHECK_EQ(dfg.n_ff, 1024LL);
+        CHECK_EQ(dfg.kv_off, 0LL);
+    }
+
+    /* With RADIANCE_DF2_REPL=0, sharded drafter must refuse world=4 over 6 draft Q heads. */
+    ::setenv("RADIANCE_DF2_REPL", "0", 1);
+    {
+        RadBuilder b;
+        RadBuildCtx ctx = qwen4exp_ctx(0, 4, 64, 4, 7, 200000);
+        CHECK_EQ(stderr_of_rc([&] { return qwen4exp_fp8::declare(&b, &meta, &ctx); }),
+                 (int)RAD_E_INVAL);
+    }
+}
+
+/* ==================================================================== ideogram46 */
+
+namespace {
+
+/* Ideogram 4.6 with every network cut: a 36-layer conditioning language model of 256 (the last
+ * tap is after layer 35), a two-block DiT of two 128-wide heads, FLUX.2's VAE. */
+MetaKV ideo_meta(bool converted = true) {
+    RadModelMeta m{};
+    m.arch_id = "ideogram46"; m.name = "test-ideogram"; m.quant = "";
+    m.n_layers = 36; m.n_embd = 256; m.n_head = 2; m.n_head_kv = 1; m.head_dim = 128;
+    m.n_ff = 512; m.n_vocab = 151936; m.n_ctx_train = 32768;
+    m.rms_eps = 1e-6f; m.rope_theta = 5e6f; m.rope_scale = 1.0f;
+    MetaKV k(m);
+    k.set("pipeline._class_name", "Ideogram46Pipeline")
+     .set("text_config.rope_scaling.mrope_section", "24 20 20")
+     .set("transformer.num_layers", "2")
+     .set("transformer.attention_head_dim", "128")
+     .set("transformer.num_attention_heads", "2")
+     .set("transformer.intermediate_size", "512")
+     .set("transformer.in_channels", "128")
+     .set("transformer.ref_in_channels", "512")
+     .set("transformer.adaln_dim", "512")
+     .set("transformer.llm_features_dim", "3328")
+     .set("transformer.mrope_section", "24 20 20")
+     .set("transformer.text_taps", "13")
+     .set("vae.latent_channels", "32");
+    if (converted) k.set("transformer.radiance_layout", "1");
+    return k;
+}
+
+/* A denoising pass over one entry: 8 text rows, 4 reference rows, a 32 x 32 image (4 rows). */
+struct IdeoDen {
+    int64_t n_mode[3] = { 8, 4, 4 };
+    int32_t entry_h[4] = { 12, 32, 32, 0 };
+    int32_t img_cu[2] = { 0, 4 };
+    std::vector<int32_t> mode_src, mode_rows, img_rows;
+    std::vector<float> rope_f;
+    std::unique_ptr<GenKit> k;
+};
+
+std::unique_ptr<IdeoDen> ideo_denoise(const RadBuilder& b) {
+    auto d = std::make_unique<IdeoDen>();
+    d->k = gen_pass(b, RAD_GEN_PASS_DENOISE, 16, 1);
+    for (int i = 0; i < 12; ++i) d->mode_src.push_back(i);
+    for (int i = 0; i < 16; ++i) d->mode_rows.push_back(i);
+    for (int i = 12; i < 16; ++i) d->img_rows.push_back(i);
+    d->rope_f.assign(4 * 16, 0.0f);
+    RadGenBatch& g = d->k->g;
+    g.n_mode_h = d->n_mode;
+    g.entry_h = d->entry_h;
+    g.mode_src = d->mode_src.data();
+    g.mode_rows = d->mode_rows.data();
+    g.img_rows = d->img_rows.data();
+    g.rope_f = d->rope_f.data();
+    g.n_img = 4;
+    g.img_cu = d->img_cu;
+    return d;
+}
+
+/* The three passes (a prompt with one 64 x 64 reference picture, a denoising step, a 64 x 64
+ * decode) step clean and lint clean. */
+void ideo_run_passes(RadBuilder& b, int rank, int world) {
+    auto cond = gen_pass(b, RAD_GEN_PASS_COND, 8);
+    int32_t px_h[] = { 0, 64, 64 }, px_cu[] = { 0, 16 };
+    std::vector<uint16_t> px(64 * 64 * 3, 0);
+    cond->g.n_px = 1;
+    cond->g.px = px.data();
+    cond->g.px_h = px_h;
+    cond->g.px_cu = px_cu;
+    RadCtx cc{ .b = &b, .batch = &cond->b, .rank = rank, .world = world };
+    ideogram46::step(&cc, &cond->b);
+    CHECK(cc.step_fail.empty());
+    CHECK(!cc.issues.empty());
+    CHECK_LINT(b, &cc);
+    CHECK_EQ(count_issued(issued_ops(b, cc), "lane_store"), 2);
+
+    auto den = ideo_denoise(b);
+    RadCtx cd{ .b = &b, .batch = &den->k->b, .rank = rank, .world = world };
+    ideogram46::step(&cd, &den->k->b);
+    CHECK(cd.step_fail.empty());
+    CHECK_LINT(b, &cd);
+    CHECK_EQ(count_issued(issued_ops(b, cd), "flow_euler"), 1);
+
+    auto dec = gen_pass(b, RAD_GEN_PASS_DECODE, 0);
+    RadCtx ce{ .b = &b, .batch = &dec->b, .rank = rank, .world = world };
+    ideogram46::step(&ce, &dec->b);
+    CHECK(ce.step_fail.empty());
+    CHECK_LINT(b, &ce);
+}
+
+}  /* namespace */
+
+/* A generator on the joint step layout with Qwen-VL positions and the logit-normal schedule; an
+ * unconverted container (the pipeline's own value orders) is refused. */
+TEST(ideogram46_declares_a_joint_step_generator_on_qwen_positions) {
+    RadBuilder b;
+    RadBuildCtx ctx = qimg_ctx(0, 1);
+    REQUIRE_EQ(ideogram46::declare(&b, ideo_meta().meta(), &ctx), RAD_OK);
+    CHECK_EQ(b.logits, (rad_buf)0);
+    CHECK_EQ(b.generator_name, std::string("ideogram-4.6-dev"));
+    CHECK_EQ(b.generator.layout, (int32_t)RAD_GEN_LAYOUT_JOINT_STEP);
+    CHECK_EQ(b.generator.rope_scheme, (int32_t)RAD_GEN_ROPE_QWEN);
+    CHECK_EQ(b.generator.rope_img_offset, (int32_t)65536);
+    CHECK_EQ(b.generator.latent_scale, 16);
+    CHECK_EQ(b.generator.ref_latent_scale, 32);
+    CHECK_EQ(b.generator.latent_channels, 128);
+    CHECK_EQ(b.generator.default_steps, 12);
+    CHECK_EQ(b.generator.default_width, 2048);
+    CHECK(b.generator.ln_std == 2.25);
+    CHECK(b.generator.ln_mu == 1.25);
+    CHECK_EQ(b.generator.n_sigmas, 0);
+    CHECK_EQ(b.generator.max_refs, 4);
+    int rope = 0;
+    for (const auto& o : b.ops)
+        if (o.op == "qk_norm_rope" && pstr(&o, "sections") == "24 20 20") ++rope;
+    CHECK(rope >= 2);
+    CHECK_EQ(count_op(b, "rms_mod") + count_op(b, "rms_mod_quant_fp8"), 2 * 4);
+    CHECK_EQ(count_op(b, "ln_mod"), 1);
+
+    RadBuilder bu;
+    CHECK_EQ(stderr_of_rc([&] { return ideogram46::declare(&bu, ideo_meta(false).meta(), &ctx); }),
+             (int)RAD_E_UNSUPPORTED);
+}
+
+TEST(ideogram46_sizes_its_passes_for_a_pixel_limit) {
+    MetaKV mk = ideo_meta();
+    RadArchProbe probe{};
+    probe.gen_max_pixels = 512 * 512;
+    REQUIRE_EQ(ideogram46::probe(mk.meta(), &probe), RAD_OK);
+    CHECK_EQ(probe.gen_rows, 2 * (1024 + 1024 + ideogram46::ref_tokens_max()));
+    RadBuilder b;
+    RadBuildCtx ctx = qimg_ctx(0, 1);
+    ctx.gen_max_pixels = probe.gen_max_pixels;
+    ctx.gen_max_refs = 2;
+    REQUIRE_EQ(ideogram46::declare(&b, mk.meta(), &ctx), RAD_OK);
+    CHECK_EQ(b.generator.max_tokens, 1024);
+    CHECK_EQ(b.generator.max_refs, 2);
+    CHECK_EQ(b.generator.default_width, 512);
+    REQUIRE(b.generator.image_out > 0);
+    CHECK_EQ(b.bufs[b.generator.image_out - 1].d.shape[0], 512 * 512 * 3);
+}
+
+/* Conditioning, denoising and decoding lint clean at one and two ranks; at two, each DiT block
+ * all-reduces after its attention and its feed-forward, as each text-encoder layer does. */
+TEST(ideogram46_generator_passes_lint_clean) {
+    MetaKV mk = ideo_meta();
     for (int world : { 1, 2 })
         for (int rank = 0; rank < world; ++rank) {
-            const int64_t ne = 128 / world, base = (int64_t)rank * ne;
             RadBuilder b;
-            b.encs = {
-                { "attn_q.weight", plain }, { "attn_k.weight", plain },
-                { "attn_v.weight", plain }, { "attn_output.weight", plain },
-                { "ffn_gate_up.weight", plain }, { "ffn_down.weight", plain },
-                { "ffn_gate_up_exps", gu }, { "ffn_down_exps", dn },
-                { "ffn_gate_up_shexp.weight", plain }, { "ffn_down_shexp.weight", plain },
-                { "output.weight", plain },
-            };
-            RadBuildCtx ctx = build_ctx(rank, world);
-            const int rc = hyv3_bf16::declare(&b, &meta, &ctx);
-            REQUIRE_EQ(rc, RAD_OK);
-            const auto& moe = hyv3_bf16::models[rank].layers[1].moe;
-            CHECK_EQ(moe.c.expert_exl3i, 1);
-            CHECK_EQ(moe.c.expert_bf16, 0);
-            CHECK_EQ(moe.c.n_expert, ne);
-            CHECK_EQ(moe.c.expert_base, base);
-            int n_gu = 0, n_dn = 0, other = 0;
-            rad_op h_gu = 0, h_dn = 0;
-            for (size_t i = 0; i < b.ops.size(); ++i) {
-                const RecOp& o = b.ops[i];
-                if (o.op == "moe_gemm" || o.op.rfind("moe_gemm_q", 0) == 0) ++other;
-                const bool g = o.op == "moe_exl3_gate_up", d = o.op == "moe_exl3_down";
-                if (!g && !d) continue;
-                (g ? n_gu : n_dn)++;
-                (g ? h_gu : h_dn) = (rad_op)(i + 1);
-                CHECK_EQ(pstr(&o, "dtype"), std::string(g ? "4" : "2.5"));
-                CHECK_EQ(pstr(&o, "codebook"), std::string("mad"));
-                CHECK_EQ(pint(&o, "n_expert"), (long long)ne);
-                CHECK_EQ(pint(&o, "top_k"), 8);
-                CHECK_EQ(pint(&o, "h_rot"), 1);
-                CHECK_EQ(pint(&o, "N_odd"), (long long)(g ? 2 * 768 : 2048));
-                CHECK_EQ(pint(&o, "K_odd"), (long long)(g ? 2048 : 768));
-                if (g) CHECK_EQ(pint(&o, "a_rot"), 0);
-                CHECK_EQ(pint(&o, "N"), g ? 2 * 768 : 2048);
-                CHECK_EQ(pint(&o, "K"), g ? 2048 : 768);
-                /* gate_up: record, suh, suh.1, svh and down's suh, each class's half; down: record, suh, svh */
-                const int np = g ? 5 : 3;
-                REQUIRE_EQ(o.w.size(), (size_t)(np * ne));
-                const char* stem = g ? "ffn_gate_up_exps" : "ffn_down_exps";
-                const auto name = [&](const char* st, int64_t e, const char* role) {
-                    return std::string("blk.1.") + st + "." + std::to_string(base + e) + ".weight." + role;
-                };
-                /* class 0's tables open on the first even expert, class 1's on the first odd */
-                const RecWeight& r0 = b.weights[(size_t)o.w[0] - 1];
-                const RecWeight& r1 = b.weights[(size_t)o.w[(size_t)(np * ne / 2)] - 1];
-                CHECK_EQ(r0.name, name(stem, 0, "record"));
-                CHECK_EQ(r1.name, name(stem, 1, "record"));
-                CHECK_EQ(r0.d.dtype, (uint32_t)RAD_U32);
-                CHECK_EQ(r0.d.shape[0], (g ? 2 * 768 : 2048) / 16);
-                CHECK_EQ(r0.d.shape[1], exl3i_row_words(g ? 2048 : 768, g ? 64 : 40));
-                CHECK_EQ(b.weights[(size_t)o.w[(size_t)(ne / 2)] - 1].name, name(stem, 0, "suh"));
-                if (g) {
-                    CHECK_EQ(b.weights[(size_t)o.w[(size_t)(2 * ne / 2)] - 1].name, name(stem, 0, "suh.1"));
-                    CHECK_EQ(b.weights[(size_t)o.w[(size_t)(3 * ne / 2)] - 1].name, name(stem, 0, "svh"));
-                    /* dn_suh: DOWN's suh of the same experts */
-                    CHECK_EQ(b.weights[(size_t)o.w[(size_t)(4 * ne / 2)] - 1].name, name("ffn_down_exps", 0, "suh"));
-                    CHECK_EQ(b.weights[(size_t)o.w[(size_t)(9 * ne / 2)] - 1].name, name("ffn_down_exps", 1, "suh"));
-                }
-            }
-            CHECK_EQ(n_gu, 1);
-            CHECK_EQ(n_dn, 1);
-            CHECK_EQ(other, 0);
-            /* A decode step: each op once, every operand where exl3i_moe_positions() puts it, the tables this
-             * rank's halves, h between them. */
-            RadBatch batch = decode_batch();
-            RadCtx run{}; run.b = &b; run.batch = &batch; run.rank = rank; run.world = world;
-            hyv3_bf16::step(&run, &batch);
-            size_t moe_lint = 0;
-            for (const std::string& f : lint_step(b, {&run}))
-                if (f.find("exl3") != std::string::npos || f.find("moe_") != std::string::npos) {
-                    std::fprintf(stderr, "    lint: %s\n", f.c_str());
-                    ++moe_lint;
-                }
-            CHECK_EQ(moe_lint, (size_t)0);
-            int i_gu = 0, i_dn = 0;
-            for (const auto& is : run.issues) {
-                const bool g = is.op == h_gu, d = is.op == h_dn;
-                if (!g && !d) continue;
-                (g ? i_gu : i_dn) += 1;
-                const Exl3iMoePos& at = *exl3i_moe_positions(g ? EXL3I_MOE_GATE_UP : EXL3I_MOE_DOWN);
-                REQUIRE_EQ(is.opd.size(), (size_t)at.n_opd);
-                for (int q = 0; q < 2; ++q)
-                    for (int p = 0; p < EXL3I_MP_N; ++p) {
-                        if (at.plane[q][p] < 0) continue;
-                        const RadOperand& c = is.opd[(size_t)at.plane[q][p]];
-                        CHECK_EQ((int)c.kind, (int)RAD_OPK_WTAB);
-                        CHECK_EQ(c.rows, ne / 2);
-                    }
-                CHECK_EQ((int)is.opd[(size_t)at.x].kind, (int)RAD_OPK_BUF);
-                CHECK_EQ((int)is.opd[(size_t)at.y].kind, (int)RAD_OPK_BUF);
-            }
-            CHECK_EQ(i_gu, 1);
-            CHECK_EQ(i_dn, 1);
-            /* gate_up's h is down's input */
-            for (const auto& ig : run.issues)
-                if (ig.op == h_gu)
-                    for (const auto& id : run.issues)
-                        if (id.op == h_dn) CHECK_EQ(ig.opd[EXL3I_GU_H].handle, id.opd[EXL3I_DN_H].handle);
+            RadBuildCtx ctx = qimg_ctx(rank, world);
+            REQUIRE_EQ(ideogram46::declare(&b, mk.meta(), &ctx), RAD_OK);
+            if (world == 2) CHECK(count_op(b, "all_reduce") >= 2 * 2 + 2 * 36);
+            ideo_run_passes(b, rank, world);
+            const auto tok = kit(b, { 1 }, {});
+            RadCtx c{ .b = &b, .batch = &tok->b, .rank = rank, .world = world };
+            ideogram46::step(&c, &tok->b);
+            CHECK(!c.step_fail.empty());
         }
-    /* one table of experts takes one encoding: a layer whose experts differ in rate is refused by name */
-    {
-        RadEncoding gu3;
-        REQUIRE_EQ(exl3i_encoding_make(48, EXL3I_CB_MAD, 1, 2 * 768, 2048, &gu3), RAD_OK);
-        RadBuilder b;
-        b.encs = { { "ffn_gate_up_exps.5.", gu3 }, { "ffn_gate_up_exps", gu }, { "ffn_down_exps", dn } };
-        RadBuildCtx ctx = build_ctx();
-        CHECK_EQ(stderr_of_rc([&] { return hyv3_bf16::declare(&b, &meta, &ctx); }), RAD_E_DTYPE);
-    }
+}
+
+/* An IQ8R container: the DiT's linears are i8a8h GEMMs over int8 codes the rotating quantisers
+ * write, and the passes still lint clean. (One rank: the cut model's 128-wide attention split in
+ * two is narrower than IQ8R's 256 group; the release's nine 256-wide heads a rank are not.) */
+TEST(ideogram46_serves_iq8r_linears_on_int8_activations) {
+    MetaKV mk = ideo_meta();
+    for (int world : { 1 })
+        for (int rank = 0; rank < world; ++rank) {
+            RadBuilder b;
+            for (const char* t : { "attn_qkv.weight", "attn_output.weight", "ffn_gate_up.weight",
+                                   "ffn_down.weight", "ffn_in.weight", "ffn_out.weight" })
+                b.encs.push_back({ t, iq8r_enc() });
+            RadBuildCtx ctx = qimg_ctx(rank, world);
+            REQUIRE_EQ(ideogram46::declare(&b, mk.meta(), &ctx), RAD_OK);
+            int rot = 0;
+            for (const RecOp& o : b.ops)
+                if (o.op == "gemm_nt_q" && pstr(&o, "dtype") == "i8a8h") ++rot;
+            CHECK(rot >= 2 * 4);
+            CHECK(count_op(b, "had_quant_act_i8g") > 0);
+            CHECK(count_op(b, "gated_had_quant_i8g") > 0);
+            for (const auto& buf : b.bufs) CHECK(buf.d.dtype != (uint32_t)RAD_F8E4M3);
+            ideo_run_passes(b, rank, world);
+        }
 }

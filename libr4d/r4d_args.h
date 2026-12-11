@@ -442,13 +442,31 @@ long r4d_cfg_ar_ts_min(const RadArgs*);
 int  r4d_cfg_prefetch_nb(const RadArgs*);
 void r4d_cfg_topk   (const RadArgs*, struct R4dTopkCfg*);
 void r4d_cfg_mv     (const RadArgs*, struct R4dMvCfg*);
-/* rmsnorm_quant_i8's decode form: 1 the row's operands in registers before the reductions, 0 the
- * pass-per-read kernel; the row's `reg` axis. */
-int  r4d_cfg_rmsq8_reg(const RadArgs*);
+/* Non-AR rmsnorm_quant_i8{,g} live in libgeneric/gen_rmsnorm_quant_i8.hip. */
 /* The bf16x12 GEMM's activation loads: 0 with the weight's where a block covers two row tiles or
  * fewer, else per block; 1 per block; 2 with the weight's (the row's `form` axis). */
 int  r4d_cfg_bf16x12_form(const RadArgs*);
 
 }  /* extern "C" */
+
+
+static inline bool r4d_i32_ok(long long v) {
+    return v >= (long long)INT32_MIN && v <= (long long)INT32_MAX;
+}
+static inline bool r4d_mul_ok(long long a, long long b, long long* out) {
+    return a >= 0 && b >= 0 && !__builtin_mul_overflow(a, b, out);
+}
+
+
+static inline bool r4d_u32_ok(long long v) {
+    return v >= 0 && v <= (long long)UINT32_MAX;
+}
+static inline bool r4d_add_ok(long long a, long long b, long long* out) {
+    return a >= 0 && b >= 0 && !__builtin_add_overflow(a, b, out);
+}
+static inline bool r4d_mul3_ok(long long a, long long b, long long c, long long* out) {
+    long long ab = 0;
+    return r4d_mul_ok(a, b, &ab) && r4d_mul_ok(ab, c, out);
+}
 
 #endif  /* R4D_ARGS_H */

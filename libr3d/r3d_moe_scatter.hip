@@ -278,7 +278,7 @@ int scatter_body(const RadArgs* a, RadStream s, bool with_inv)
             R3D_KLAUNCH(scatter_small_kernel<false>, dim3(1), dim3(kScatWaves * kSortWave),
                         (hipStream_t)s, idp, sp, op, cp, (uint32_t)T, (uint32_t)n_expert,
                         (int32_t)base, prot, ip);
-        return (int)hipGetLastError();
+        return hipGetLastError() == hipSuccess ? RAD_OK : R3D_NO(RAD_E_DEVICE);
     }
 
     const long long n_tile = (T + kScatterTile - 1) / kScatterTile;
@@ -297,7 +297,7 @@ int scatter_body(const RadArgs* a, RadStream s, bool with_inv)
         R3D_KLAUNCH(scatter_place_kernel<false>, dim3((unsigned)n_tile), dim3(kScatterTile),
                     (hipStream_t)s, idp, bcnt, op, sp, (uint32_t)T, (uint32_t)n_expert,
                     (int32_t)base, prot, ip);
-    return (int)hipGetLastError();
+    return hipGetLastError() == hipSuccess ? RAD_OK : R3D_NO(RAD_E_DEVICE);
 }
 
 }  // namespace
@@ -307,12 +307,6 @@ extern "C" {
 int r3d_rad_moe_scatter(const RadArgs* a, RadStream s)
 {
     return scatter_body(a, s, false);
-}
-
-/* moe_scatter_inv: the same sort, plus the inverse permutation (each slot's row in sorted_tok). */
-int r3d_rad_moe_scatter_inv(const RadArgs* a, RadStream s)
-{
-    return scatter_body(a, s, true);
 }
 
 /* The three-pass form's per-tile counts, [n_tile, n_expert] i32; the small form needs none. */

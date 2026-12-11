@@ -1,47 +1,23 @@
 /* ERNIE-5.5 reasoning, <ernie:tool_call><invoke> parsing, streaming and Jinja template. */
 #include "rad_test.h"
+#include "chatparse_test_util.h"
 #include "text/chat.h"
 #include "text/chatfmt.h"
 #include "text/chatparse.h"
 #include "../arch/ernie55/chat.h"
 
 #include "util/json.h"
-#include <fstream>
-#include <sstream>
 #include <string>
 
 using namespace rad;
 using json = Json;
 
-static const json& tools() {
-    static const json t = json::parse(R"([
-      {"type":"function","function":{"name":"weather","parameters":{"type":"object",
-       "properties":{"city":{"type":"string"},"days":{"type":"integer"},
-                     "verbose":{"type":"boolean"},"units":{"type":"array","items":{"type":"string"}}}}}},
-      {"type":"function","function":{"name":"ping","parameters":{"type":"object","properties":{}}}}
-    ])");
-    return t;
-}
+static const json& tools() { return rad_chattest::sample_tools(); }
 
-static ChatFormat format() {
-    ChatFormat f;
-    std::string why;
-    CHECK_OK(chat_format_from_abi(ernie55::ernie55_chat_format(), &f, &why));
-    CHECK_OK(chat_format_check(f, &why));
-    return f;
-}
+static ChatFormat format() { return rad_chattest::format_from_abi(ernie55::ernie55_chat_format()); }
 
 static std::shared_ptr<const ReplyParser> parser(const std::string& prefix, bool with_tools = true) {
-    std::string why;
-    ChatFormat f = format();
-    std::shared_ptr<const ReplyFormat> rf;
-    std::shared_ptr<const ReplyParser> p;
-    CHECK_OK(ReplyFormat::compile(f, &rf, &why));
-    ReplyOptions opts;
-    opts.generation_prompt = prefix;
-    opts.tools = with_tools ? &tools() : nullptr;
-    if (rf) CHECK_OK(ReplyParser::create(rf, opts, &p, &why));
-    return p;
+    return rad_chattest::make_parser(format(), prefix, with_tools ? &tools() : nullptr);
 }
 
 TEST(ernie55_thinking_and_parallel_invoke_calls_survive_one_byte_streaming) {
@@ -71,18 +47,7 @@ TEST(ernie55_thinking_and_parallel_invoke_calls_survive_one_byte_streaming) {
     CHECK(json::parse(expected.calls[1].arguments) == json::object());
     CHECK(expected.calls[1].closed);
 
-    auto stream = p->open();
-    for (char c : s) stream->feed(std::string_view(&c, 1), nullptr);
-    stream->finish(nullptr);
-    const ReplyMessage& got = stream->message();
-    CHECK_EQ(got.reasoning, expected.reasoning);
-    CHECK_EQ(got.content, expected.content);
-    REQUIRE_EQ(got.calls.size(), expected.calls.size());
-    for (size_t i = 0; i < got.calls.size(); ++i) {
-        CHECK_EQ(got.calls[i].name, expected.calls[i].name);
-        CHECK_EQ(got.calls[i].arguments, expected.calls[i].arguments);
-        CHECK(got.calls[i].closed);
-    }
+    rad_chattest::check_one_byte_stream(*p, s, expected);
 }
 
 TEST(ernie55_thinking_off_and_unclosed_thought_before_tool_call) {
@@ -117,7 +82,7 @@ TEST(ernie55_grammar_starts_on_tool_call_opener) {
 }
 
 TEST(ernie55_jinja_template_renders_settings_tools_history_and_generation_prompt) {
-    const std::string path = std::string(RAD_CHAT_FIXTURES) + "/../../../data/ernie55-chat-template.jinja";
+    const std::string path = std::string(RAD_CHAT_FIXTURES) + "/../../../deploy/chat-templates/ernie55-chat-template.jinja";
     std::ifstream file(path, std::ios::binary);
     REQUIRE((bool)file);
     std::ostringstream ss;
@@ -170,6 +135,76 @@ TEST(ernie55_jinja_template_renders_settings_tools_history_and_generation_prompt
     CHECK(hp.prompt.find("<|ernie:im_start|>tool\n"
                          "<ernie:tool_output>Sunny</ernie:tool_output>\n"
                          "<ernie:tool_output>OK</ernie:tool_output><|ernie:im_end|>") != std::string::npos);
+}
+
+TEST(ernie55_real_call_quoting_format_tags_in_arg_survives_unclosed_think) {
+    auto p = parser("<|ernie:im_start|>assistant\n<ernie:think>");
+    REQUIRE(p != nullptr);
+    const std::string arg_val = "literal </ernie:tool_call> then </ernie:think> inside arg";
+    const std::string reply =
+        "Plan."
+        "<ernie:tool_call>\n"
+        "<invoke name=\"weather\"><parameter name=\"city\">" + arg_val + "</parameter></invoke>\n"
+        "</ernie:tool_call>";
+
+    auto check_msg = [&](const ReplyMessage& m) {
+        CHECK_EQ(m.reasoning, std::string("Plan."));
+        CHECK(m.content.empty());
+        REQUIRE_EQ(m.calls.size(), (size_t)1);
+        CHECK_EQ(m.calls[0].name, std::string("weather"));
+        CHECK(m.calls[0].closed);
+        CHECK_EQ(json::parse(m.calls[0].arguments)["city"].get<std::string>(), arg_val);
+    };
+
+    check_msg(reply_parse(*p, reply));
+
+    auto stream = p->open();
+    for (char c : reply) stream->feed(std::string_view(&c, 1), nullptr);
+    stream->finish(nullptr);
+    check_msg(stream->message());
+}
+
+TEST(ernie55_quoted_call_in_reasoning_with_nested_tags_stays_reasoning) {
+    auto p = parser("<|ernie:im_start|>assistant\n<ernie:think>");
+    REQUIRE(p != nullptr);
+    const std::string quoted =
+        "Example: <ernie:tool_call><invoke name=\"weather\"><parameter name=\"city\">"
+        "foo </ernie:tool_call> and </ernie:think> bar"
+        "</parameter></invoke></ernie:tool_call> done.";
+    const std::string reply = quoted + "</ernie:think>Final answer.";
+
+    auto check_msg = [&](const ReplyMessage& m) {
+        CHECK_EQ(m.reasoning, quoted);
+        CHECK_EQ(m.content, std::string("Final answer."));
+        CHECK(m.calls.empty());
+    };
+
+    check_msg(reply_parse(*p, reply));
+
+    auto stream = p->open();
+    for (char c : reply) stream->feed(std::string_view(&c, 1), nullptr);
+    stream->finish(nullptr);
+    check_msg(stream->message());
+}
+
+TEST(ernie55_quoted_arg_straddling_hold_limit_agrees_whole_and_bytewise) {
+    auto p = parser("<|ernie:im_start|>assistant\n<ernie:think>");
+    REQUIRE(p != nullptr);
+    const std::string pad(33 * 1024, 'x');
+    const std::string reply =
+        "Plan.<ernie:tool_call><invoke name=\"weather\"><parameter name=\"city\">" +
+        pad + "</ernie:tool_call></ernie:think></parameter></invoke></ernie:tool_call>";
+    const ReplyMessage whole = reply_parse(*p, reply);
+    auto stream = p->open();
+    for (char c : reply) stream->feed(std::string_view(&c, 1), nullptr);
+    stream->finish(nullptr);
+    const ReplyMessage& by_byte = stream->message();
+    CHECK_EQ(whole.reasoning, by_byte.reasoning);
+    CHECK_EQ(whole.content, by_byte.content);
+    REQUIRE_EQ(whole.calls.size(), (size_t)1);
+    REQUIRE_EQ(by_byte.calls.size(), (size_t)1);
+    CHECK_EQ(whole.calls[0].name, by_byte.calls[0].name);
+    CHECK_EQ(whole.calls[0].arguments, by_byte.calls[0].arguments);
 }
 
 RAD_TEST_MAIN()

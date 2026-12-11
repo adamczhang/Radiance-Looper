@@ -214,25 +214,64 @@ inline bool match_partial_char(const GbnfElement* pos, PartialUtf8 partial) {
     if (n_remain < 0 || (n_remain == 1 && partial_value < 2)) return false;
 
     uint32_t low  = partial_value << (n_remain * 6);
-    const uint32_t high = low | (uint32_t)((1 << (n_remain * 6)) - 1);
+    uint32_t high = low | (uint32_t)((1 << (n_remain * 6)) - 1);
     if (low == 0) {
         if (n_remain == 2)      low = 1u << 11;
         else if (n_remain == 3) low = 1u << 16;
     }
+    if (n_remain == 2 && partial_value == 0xDu) high = 0xD7FFu;
+    if (high > 0x10FFFFu) high = 0x10FFFFu;
+    if (low > high || (low >= 0xD800u && high <= 0xDFFFu)) return false;
 
+    if (is_positive) {
+        do {
+            if (pos[1].type == GRE_CHAR_RNG_UPPER) {
+                if (pos->value <= pos[1].value && pos->value <= high && low <= pos[1].value) return true;
+                pos += 2;
+            } else if (pos->type == GRE_CHAR_ANY) {
+                return true;
+            } else {
+                if (low <= pos->value && pos->value <= high) return true;
+                pos += 1;
+            }
+        } while (pos->type == GRE_CHAR_ALT);
+        return false;
+    }
+
+    /* Negated class (GRE_CHAR_NOT): admissible iff at least one valid scalar code point in
+     * [low, high] (excluding UTF-16 surrogates 0xD800..0xDFFF) is NOT covered by the excluded
+     * intervals. Collect overlapping excluded intervals, merge them, and check full coverage. */
+    std::vector<std::pair<uint32_t, uint32_t>> excl;
     do {
+        uint32_t a = 0, b = 0;
         if (pos[1].type == GRE_CHAR_RNG_UPPER) {
-            if (pos->value <= high && low <= pos[1].value) return is_positive;
+            a = pos->value;
+            b = pos[1].value;
             pos += 2;
         } else if (pos->type == GRE_CHAR_ANY) {
-            return true;
+            return false;
         } else {
-            if (low <= pos->value && pos->value <= high) return is_positive;
+            a = b = pos->value;
             pos += 1;
+        }
+        if (a <= b && a <= high && low <= b) {
+            excl.push_back({ a < low ? low : a, b > high ? high : b });
         }
     } while (pos->type == GRE_CHAR_ALT);
 
-    return !is_positive;
+    if (excl.empty()) return true;
+    /* Surrogates are never valid UTF-8 scalar values, so treat them as already excluded. */
+    if (low <= 0xDFFFu && 0xD800u <= high) {
+        excl.push_back({ low > 0xD800u ? low : 0xD800u, high < 0xDFFFu ? high : 0xDFFFu });
+    }
+    std::sort(excl.begin(), excl.end());
+    uint32_t cur = low;
+    for (const auto& iv : excl) {
+        if (iv.first > cur) return true;
+        if (iv.second >= high) return false;
+        if (iv.second + 1u > cur) cur = iv.second + 1u;
+    }
+    return true;
 }
 
 /* Elements the char range at pos spans: the cost of one match_char, which walks the whole range
