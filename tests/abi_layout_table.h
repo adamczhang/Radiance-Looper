@@ -1,4 +1,4 @@
-/* abi_layout_table.h -- every abi/ struct's size and field offsets at RAD_ABI_VERSION 50 and
+/* abi_layout_table.h -- every abi/ struct's size and field offsets at RAD_ABI_VERSION 51 and
  * RAD_FORMAT_VER 2, as { type, field, offset, size } rows ("" is the struct itself). A snapshot
  * of the headers on x86-64 Linux, which abi_layout_test.cpp holds the layout to; regenerate it
  * from the test's printout only together with a version bump. */
@@ -52,7 +52,7 @@
 { "RadArgs", "world_size", 60, 4 },
 { "RadArgs", "kv_used_max_h", 64, 4 },
 { "RadArgs", "wgp_count", 68, 4 },
-{ "RadBatch", "", 0, 552 },
+{ "RadBatch", "", 0, 560 },
 { "RadBatch", "phase", 0, 4 },
 { "RadBatch", "step", 4, 4 },
 { "RadBatch", "n_tok", 8, 8 },
@@ -124,6 +124,7 @@
 { "RadBatch", "n_mm_aux", 504, 4 },
 { "RadBatch", "mm_aux", 512, 32 },
 { "RadBatch", "filt_b", 544, 8 },
+{ "RadBatch", "reasoning_h", 552, 8 },
 { "RadBufDecl", "", 0, 80 },
 { "RadBufDecl", "dtype", 0, 4 },
 { "RadBufDecl", "rank", 4, 4 },
@@ -659,6 +660,11 @@
 { "RadLayout", "shape", 16, 48 },
 { "RadLayout", "align", 64, 8 },
 { "RadLayout", "bytes", 72, 8 },
+{ "RadLlama3", "", 0, 16 },
+{ "RadLlama3", "factor", 0, 4 },
+{ "RadLlama3", "low", 4, 4 },
+{ "RadLlama3", "high", 8, 4 },
+{ "RadLlama3", "orig", 12, 4 },
 { "RadModelMeta", "", 0, 160 },
 { "RadModelMeta", "arch_id", 0, 8 },
 { "RadModelMeta", "name", 8, 8 },
@@ -1079,8 +1085,3 @@
 { "RadMtpCoupleState", "scheme", 156, 4 },
 { "RadMtpCoupleState", "blk", 160, 4 },
 { "RadMtpCoupleState", "pad_", 164, 4 },
-{ "RadLlama3", "", 0, 16 },
-{ "RadLlama3", "factor", 0, 4 },
-{ "RadLlama3", "low", 4, 4 },
-{ "RadLlama3", "high", 8, 4 },
-{ "RadLlama3", "orig", 12, 4 },

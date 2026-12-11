@@ -393,6 +393,9 @@ typedef struct RadBatch {
     /* An image filter's pass (rad_declare_image_filter; `gen` is RAD_GEN_PASS_FILTER): its
      * payload. Null on every other step. */
     const struct RadFilterBatch* filt_b;
+    /* ---- appended in ABI 51 (reasoning phase) */
+    /* Host mask for a reasoning-aware architecture, indexed by token row. Null for stock passes. */
+    const uint8_t* reasoning_h;
 } RadBatch;
 
 /* What a generator pass carries beside the step batch's own fields, which keep their meanings:

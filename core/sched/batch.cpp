@@ -360,6 +360,11 @@ int BatchBuilder::init(Program& prog, const Config& cfg, const ChunkGeometry& ge
     RAD_TRY(alloc_set(set_, prog.kv_groups));
     out_next_ = 0;
     out_last_ = -1;
+    reasoning_rows_on_ = std::any_of(prog.ops.begin(), prog.ops.end(), [](const OpInfo& op) {
+        return op.op == "hc_cascade_norm";
+    });
+    if (reasoning_rows_on_)
+        for (auto& out : out_) out.reasoning.resize((size_t)max_tok_);
     if (mm_on_) RAD_TRY(alloc_media());
 
     /* Report both the reservation and the block-table share of it: tables are carved for the
@@ -1092,6 +1097,9 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
     int64_t n_mm = 0;
     int64_t n_bidi = 0, vl_rows = 0;
     if (mm_on_ && s.h_vl) std::memset(s.h_vl, 0, (size_t)max_tok_ * sizeof(int32_t));
+    bool reasoning_rows = false;
+    uint8_t* reasoning = reasoning_rows_on_ && !plan.draft_pass ? o.reasoning.data() : nullptr;
+    if (reasoning) std::fill_n(reasoning, n_tok, uint8_t{0});
     bool lora_rows = false;
     int32_t cvec_rows = 0;
     int64_t n_pw = 0;
@@ -1143,6 +1151,37 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
                     s.h_parent[k + a0 + j] = a0 + p;
                     s.h_pos[k + a0 + j] = e.ctx_len + a0 + dep[j];
                 }
+            }
+        }
+        if (reasoning && !e.dev && e.req && e.req->sp.reasoning.known()) {
+            const Request& req = *e.req;
+            const auto prompt_size = (int64_t)req.prompt.size();
+            /* For a verify tree, inherit the phase of the parent, never a sibling. For
+             * preempted sequences use the original committed interval when replaying output. */
+            ReasoningCount branch[1 + RAD_SCHED_MAX_SPEC];
+            const int32_t anchor = e.n_tokens - 1 - e.n_spec;
+            auto phase = [&](int64_t pos) {
+                ReasoningCount state;
+                state.start(req.sp.reasoning);
+                if (req.reasoning_end >= 0 && pos >= req.reasoning_end)
+                    state.st = ReasoningCount::Done;
+                else if (req.reasoning_start >= 0 && pos >= req.reasoning_start)
+                    state.st = ReasoningCount::Think;
+                return state;
+            };
+            for (int32_t j = std::max<int64_t>(0, prompt_size - e.ctx_len); j < e.n_tokens; ++j) {
+                const auto pos = (int64_t)e.ctx_len + j - prompt_size;
+                ReasoningCount state;
+                if (j <= anchor) {
+                    state = phase(pos);
+                } else {
+                    const int parent = plan.spec_is_tree ? s.h_parent[k + j] : j - 1;
+                    state = branch[parent - anchor];
+                    state.push(req.sp.reasoning, s.h_tok[k + j]);
+                }
+                if (j >= anchor) branch[j - anchor] = state;
+                reasoning[k + j] = state.inside();
+                reasoning_rows |= state.inside();
             }
         }
         /* Every row of a sequence runs with its request's adapter (RadBatch::lora_slot), fixed at
@@ -1491,6 +1530,7 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
         B.token_ids = on_rank(base, b0, s.d_tok);
         B.positions = on_rank(base, b0, s.d_pos);
         B.positions_h = s.h_pos;
+        B.reasoning_h = reasoning_rows ? reasoning : nullptr;
         B.cu_seqlens = on_rank(base, b0, s.d_cu);
         B.seq_ids = on_rank(base, b0, s.d_sid);
         B.n_out = n_out;

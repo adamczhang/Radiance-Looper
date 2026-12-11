@@ -84,6 +84,7 @@
  */
 #include <cstdlib>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <arch/rad_arch.h>
@@ -167,6 +168,8 @@ static const char* src_l(Names& nm, bool gguf, const char* pre, long long l,
                 : nm.ckpt("%s.%lld.%s", pre, l, hf_suffix);
 }
 
+#include "loop/loop_qwen4exp.h"   /* LOOP: the looped adapter's types (docs/LOOP.md) */
+#include "loop/cascade.h"
 struct Model {
     Names          nm{""};
     Geom           g{};
@@ -315,6 +318,8 @@ struct Model {
     bool     has_tail_tap = false;
     rad_buf  b_dfsrc = 0;                 /* [max_tok, n_taps * n_embd] */
     rad_op   op_tap = 0;
+    Cascade     cascade;
+    Loop        loop;     /* LOOP: off (the default) is the stock model */
 };
 
 /* hc_write_read's rows: decode and verify steps (several sequences at depth 3 included). */
@@ -325,6 +330,62 @@ static bool hc_wread_on() {
 }
 
 static Model g_model[MAX_SLOTS];
+#include "loop/loop_qwen4exp.inc.h"   /* LOOP: the loop's declare and step */
+#include "loop/cascade.inc.h"
+
+static const char* const kLooperModes[] = {"auto", "off", "flash-next", "hc-cascade"};
+static const RadOptionSpec kLooperOptions[] = {
+    {"looper-mode", RAD_OPT_ENUM, "auto", kLooperModes, 4,
+     "Choose Flash Next looping, Qwen4 HC-Cascade v4, or off. Auto reads the legacy environment."},
+    {"looper-adapter", RAD_OPT_STRING, "", nullptr, 0,
+     "Path to the selected mode's safetensors file with a matching JSON sidecar."},
+    {"looper-passes", RAD_OPT_INT, "2", nullptr, 0,
+     "Number of recurrent passes for Flash Next (1 to 8)."},
+};
+
+static int resolve_looper(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx, Model& m) {
+    const auto* opts = meta->options;
+    const int n = meta->n_options;
+    const std::string_view mode = rad_param_gets(opts, n, "looper-mode", "auto");
+    const char* path = rad_param_gets(opts, n, "looper-adapter", "");
+    if (mode == "auto") {
+        if (*path) {
+            std::fprintf(stderr, "radiance: looper-adapter requires an explicit looper-mode\n");
+            return RAD_E_INVAL;
+        }
+        auto enabled_path = [](const char* key) -> const char* {
+            const char* value = std::getenv(key);
+            return value && *value && std::strcmp(value, "off") && std::strcmp(value, "none")
+                       ? value : nullptr;
+        };
+        const char* flash = enabled_path("RADIANCE_LOOP_ADAPTER");
+        const char* cascade = enabled_path("RADIANCE_HC_CASCADE_ADAPTER");
+        if (flash && cascade) {
+            std::fprintf(stderr, "radiance: select one Looper adapter in the environment or set "
+                                 "looper-mode and looper-adapter for each model in YAML\n");
+            return RAD_E_INVAL;
+        }
+        if (flash) {
+            const char* passes = std::getenv("RADIANCE_LOOP_PASSES");
+            return loop_resolve(b, ctx, m, flash, loop_env_int("RADIANCE_LOOP_PASSES", 2),
+                                passes && *passes);
+        }
+        return cascade ? cascade_resolve(ctx, m, cascade) : RAD_OK;
+    }
+    if (mode == "off") return RAD_OK;
+    if ((mode != "flash-next" && mode != "hc-cascade") || !*path) {
+        std::fprintf(stderr, "radiance: looper-mode flash-next or hc-cascade requires looper-adapter\n");
+        return RAD_E_INVAL;
+    }
+    if (mode == "hc-cascade") return cascade_resolve(ctx, m, path);
+    const int64_t passes = rad_param_geti(opts, n, "looper-passes", 2);
+    if (passes < 1 || passes > 8) {
+        std::fprintf(stderr, "radiance: looper-passes must be between 1 and 8\n");
+        return RAD_E_INVAL;
+    }
+    return loop_resolve(b, ctx, m, path, (int)passes, false);
+}
+
 
 /* The n-gram table's row count, by prime search.
  *
@@ -420,6 +481,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * same rank (every rebuild, every test case) otherwise overwrites the pointer and leaks the
      * pin. The copy is read only by a step's memcpys, and no step runs across a declare. */
     if (m.pipe_cu_h) rad_dev_free(m.pipe_cu_h, RAD_MEM_HOST_PINNED);
+    loop_release(m);                  /* LOOP: and the last declare's adapter upload */
+    if (m.cascade.device_weights) rad_dev_free(m.cascade.device_weights, RAD_MEM_DEVICE);
     m = Model{};
     m.nm = Names(ctx->scope ? ctx->scope : "");
     Names& nm = m.nm;
@@ -927,6 +990,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
     }
 
+    m.media = VisionTower::present(meta) && ctx->max_enc_patches > 0;   /* LOOP: early, for loop_resolve */
+    RAD_ARCH_TRY(resolve_looper(b, meta, ctx, m));
     /* ---- buffers. */
     const int64_t q_dim    = g.q_dim();
     const int64_t kv_dim   = g.kv_dim();
@@ -950,7 +1015,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
          * steps, so step() falls back to step_serial there while keeping pure prefill steps
          * pipelined (prefill rows have phase < 2, where hc_token_gate_pid is a no-op). */
         m.cvec_has_pid = (ctx->cvec && ctx->cvec->tgate_has_pid != 0);
-        m.pipe_on = m.span_on && g.world > 1 && ar_exact_write_rows(g) < g.max_tok;
+        m.pipe_on = m.span_on && g.world > 1 && ar_exact_write_rows(g) < g.max_tok &&
+                    !m.loop.on;
         /* --prefill-span-pass step, where a spanned step runs serially: nothing there needs the
          * routed pass to be a piece (the pipelined step overlaps a piece's pass with the other
          * piece's all-reduce, and keeps them), and a pass over the whole step reads each expert's
@@ -1173,7 +1239,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * step up to the drafter's context pass, which reads it. */
     if (ctx->max_spec > 0) {
         const char* da = rad_meta_gets(meta, "draft.architectures", "");
-        if (da && std::strstr(da, "DFlash")) {
+        const char* drf = std::getenv("RADIANCE_DRAFTER");   /* LOOP: `mtp` keeps the MTP head (benchmarks) */
+        if (da && std::strstr(da, "DFlash") && !(drf && !std::strcmp(drf, "mtp"))) {   /* LOOP */
             m.n_taps = parse_layer_ids(
                 rad_meta_gets(meta, "draft.dflash_config.target_layer_ids", nullptr),
                 g.n_layer, m.tap_layer, Model::MAX_TAPS);
@@ -1230,7 +1297,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                        RAD_WEIGHTS(m.w_tok)),
                    {}, {m.a_x.x});
     /* The encoder's rows overwrite the lookup before its reduction (see MediaRows). */
-    m.media = VisionTower::present(meta) && ctx->max_enc_patches > 0;
     if (m.media) RAD_ARCH_TRY(m.mrows.declare(b, T, g.n_embd, m.a_x.x));
     /* Always exact: this sums disjoint rows, a token's embedding coming from exactly one rank. */
     if (g.world > 1)
@@ -1550,6 +1616,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
         lay.mlp.ar_out_take = lay.hc_ffn.ar_take();
         lay.mlp.hr_in = fcfg.rotate != 0;
+        lay.mlp.loop.want_sff_x = m.loop.touches(l);   /* LOOP: the down LoRA reads sff.x */
         RAD_ARCH_TRY(lay.mlp.declare(b, nm, g, (int)l, mw, ms, false, false, kArNone,
                                      lay.hc_ffn.op_ar_write != 0));
         /* The write behind the block takes its gather where it can, declared after the block so
@@ -1910,6 +1977,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* The vision tower, last: an encoder pass issues nothing else, so its activations share the
      * arena with every buffer above. Its weight groups start past every text layer and the MTP
      * head. */
+    RAD_ARCH_TRY(loop_declare(b, ctx, m));   /* LOOP: the passes, after every layer is final */
+    RAD_ARCH_TRY(cascade_declare(b, ctx, m));
     if (m.media) RAD_ARCH_TRY(m.vit.declare(b, meta, ctx, nm, g.n_embd, (int)g.n_layer + 64));
     return RAD_OK;
 }
@@ -2171,13 +2240,14 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
         wflush();
         hcn.read_pieces(c, T, batch->ckpt_cut);
     };
-    for (int64_t li = 0; li < (int64_t)m.layers.size(); ++li) {
-        const Layer& l = m.layers[(size_t)li];
+    for (LoopWalk lw(c, batch, m); lw.next(wflush);) {   /* LOOP: the layers, and each extra pass's */
+        const int64_t li = lw.li;                    /* LOOP */
+        const Layer& l = lw.layer();                 /* LOOP */
         /* Before the attention connection reads the stream, which is where the reference puts it. */
         if (li == m.ple_layer) { wflush(); m.ple.step(c, batch); }
         /* A checkpoint inside the step (RadBatch::ckpt_cut) cuts the reads' pieces there. */
         rd(l.hc_mix);
-        if (li > 0) issue_taps(c, m, li - 1, T);
+        if (li > 0 && lw.taps()) issue_taps(c, m, li - 1, T);   /* LOOP: RADIANCE_LOOP_TAPS */
         /* The calibration taps read the codes the mixer's GEMMs read: its input before it runs,
          * its output projection's input before the feed-forward's connection reuses the pair. */
         if (l.cs_in >= 0) m.calib.tap(c, (size_t)l.cs_in, T);
@@ -2213,8 +2283,12 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
         wdefer(l.hc_mix);
         if (!wfuse) dbg_resid(c, (int)li, "mix", g.n_embd, m.b_h, m.a_x.x);
         rd(l.hc_ffn);
-        l.mlp.step(c, batch);
-        wdefer(l.hc_ffn);
+        if (m.cascade.adapter && batch->reasoning_h && li >= kCascadeStart)
+            cascade_ffn(c, m, batch, (int)li);
+        else {
+            l.mlp.step(c, batch);
+            wdefer(l.hc_ffn);
+        }
         /* The request's control vector, on the stream the write just finished. */
         if (l.proj.steered()) wflush();
         l.proj.step(c, batch, 0, T);
@@ -2273,8 +2347,9 @@ static void step(RadCtx* c, const RadBatch* batch) {
     const bool pid_serial =
         m.cvec_has_pid &&
         (batch->phase != RAD_PHASE_PREFILL || batch->n_tok_decode > 0 || batch->control_vector != 0);
-    if (pipelined(m, T) && !pid_serial) step_pipelined(c, batch, m, pcu);
-    else                                step_serial(c, batch, m, pcu);
+    const bool reasoning_serial = m.cascade.adapter && batch->reasoning_h;
+    if (pipelined(m, T) && !pid_serial && !reasoning_serial) step_pipelined(c, batch, m, pcu);
+    else                                                    step_serial(c, batch, m, pcu);
 
     /* On a trunk step, output_hc is row-independent and nothing after it reads `a_x.x` unless a
      * DFlash2 tap or lm_head calibration site reads the final layer. Skip output_hc when no rows
@@ -2444,6 +2519,12 @@ RAD_ARCH_PLUGIN_CLAIMS(qwen4exp_fp8, "0.1.0",
                        "checkpoint or GGUF split",
                        { "qwen4exp", "",              0,                         0 },
                        { "qwen4exp", "gguf_ftype_15", RAD_ARCH_CLAIM_NO_IMPORTS, 0 })
+extern "C" int rad_plugin_option_count(void) {
+    return (int)(sizeof(qwen4exp_fp8::kLooperOptions) / sizeof(qwen4exp_fp8::kLooperOptions[0]));
+}
+extern "C" const RadOptionSpec* rad_plugin_option_at(int i) {
+    return i >= 0 && i < rad_plugin_option_count() ? &qwen4exp_fp8::kLooperOptions[i] : nullptr;
+}
 extern "C" uint64_t rad_arch_pass_key(RadCtx* c, const RadBatch* batch,
                                       const int32_t* used_max_h) {
     return qwen4exp_fp8::pass_key(c, batch, used_max_h);

@@ -160,6 +160,7 @@ public:
     void set_ckpt_cut(bool on) { ckpt_cut_on_ = on; }
     /* Attach per-engine CAST routing state (null for non-CAST deployments). */
     void set_cvec_cast(CvecCastState* st) { cvec_cast_ = st; }
+    bool reasoning_rows_on() const { return reasoning_rows_on_; }
 
     /* The last build's slab and offsets on one rank, for the advance. The caller supplies mode,
      * round, slot state and inputs (advance.h). */
@@ -305,6 +306,7 @@ private:
         std::vector<std::vector<RadKVStream>>     stream;
         std::vector<RadBatch>                     batch;
         std::vector<int32_t>                      kv_used_max_h;
+        std::vector<uint8_t>                      reasoning;
         /* The build's sequences in row order (step_seqs); none for an encoder pass. */
         std::vector<uint64_t>                     seqs;
         bool                                      has_seqs = false;
@@ -388,6 +390,7 @@ private:
     bool                   ckpt_cut_on_ = false;   /* set_ckpt_cut */
     /* The engine serves runtime LoRA adapters (Config::lora): the batch carries each row's slot. */
     bool                   lora_on_ = false;
+    bool                   reasoning_rows_on_ = false;
     /* The trunk's window group (RAD_KV_WINDOW, not a drafter's), -1 for none: a run read both ways
      * is attended on sliding layers, over this group's block table, so RadBatch::bidi_used counts
      * from that table's first position (build()). */

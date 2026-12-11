@@ -423,6 +423,7 @@ add_subdirectory(arch)
 add_subdirectory(plugin/spechub)
 # glm: GLM-5.3-Flash's own fused kernels, ops only glm5next issues where a library declares them.
 add_subdirectory(plugin/glm)
+add_subdirectory(plugin/loopk)   # LOOP: the looped qwen4exp adapter's kernels (docs/LOOP.md)
 add_subdirectory(tools)
 if(RAD_BUILD_TESTS)
   enable_testing()
